@@ -4195,8 +4195,6 @@ setTimeout(() => {
       document.querySelectorAll('.parent-nav-group').forEach(group => {
         group.open = !!tabBtn && group.contains(tabBtn);
       });
-      // Save current tab to localStorage for persistence on refresh
-      localStorage.setItem('parentActiveTab', name);
       // Clear red dot when tab is visited
       clearRedDot(name);
       if (name === 'upcoming') loadUpcoming(true);
@@ -4334,7 +4332,7 @@ setTimeout(() => {
       tabCheckbox.checked=!!ack; tabCheckbox.disabled=!!ack||readOnlyView; tabButton.style.display=ack||readOnlyView?'none':'inline-block'; box.style.display='block';
       if(ack){document.getElementById('policyAckStatus').textContent=`Acknowledged ${new Date(ack.acknowledged_at).toLocaleString()}`;}else{document.getElementById('policyAckStatus').textContent='';}
       const popupKey=String(currentStudent?.id||'');
-      if(!ack&&!readOnlyView&&popupKey&&popupKey!==policyPopupShownFor){policyPopupShownFor=popupKey;showTab('policies');document.getElementById('policyAckModalCheckbox').checked=false;document.getElementById('policyAckModal').style.display='flex';}
+      if(!ack&&!readOnlyView&&popupKey&&popupKey!==policyPopupShownFor){policyPopupShownFor=popupKey;document.getElementById('policyAckModalCheckbox').checked=false;document.getElementById('policyAckModal').style.display='flex';}
     }
     async function acknowledgeCurrentPolicy(fromModal=false){const checkbox=document.getElementById(fromModal?'policyAckModalCheckbox':'policyAckCheckbox');if(!checkbox.checked){alert('Please tick the checkbox to acknowledge the policies.');return;}if(!activePolicy||!currentStudent)return;const r=await fetch('/api/parent/policies/acknowledge',{method:'POST',headers:{'Content-Type':'application/json','x-parent-token':localStorage.getItem('parentPolicyToken')||''},body:JSON.stringify({student_id:currentStudent.id,version:activePolicy.version})});const d=await r.json();if(!r.ok){alert(d.error||'Could not save acknowledgement');return;}document.getElementById('policyAckModal').style.display='none';document.getElementById('policyAckCheckbox').checked=false;document.getElementById('policyAckModalCheckbox').checked=false;await loadParentPolicies();}
     function showDashboard() {
@@ -4350,7 +4348,6 @@ setTimeout(() => {
       loadBadges();
       loadClassPoints();
       loadScoreHistory();
-      loadUpcoming();
       checkForFeedback();
 
       // Pre-load non-announcement tabs in background after 1.5 seconds
@@ -4404,15 +4401,7 @@ setTimeout(() => {
       _parentDbPing();                                                       // layer 0
       // 
 
-      // Restore last active tab from localStorage
-      let savedTab = localStorage.getItem('parentActiveTab');
-      // Map old tab names to new ones
-      if (savedTab === 'updates') savedTab = 'announcements';
-      if (savedTab === 'homework') savedTab = 'past';
-      if (savedTab === 'speakingLab') savedTab = 'learningLab';
-      if (savedTab && document.getElementById(savedTab + 'Tab')) {
-        showTab(savedTab);
-      }
+      showTab('upcoming');
     }
 
     // ==================== RED DOT INDICATORS ====================

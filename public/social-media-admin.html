@@ -149,6 +149,11 @@
     .btn-render { background: #7c3aed; color: white; display: none; }
     #socialVideoDownloadLink { display: none; margin-top: 12px; color: #2563eb; text-decoration: none; font-weight: 800; }
     .empty { color: #64748b; }
+    .daily-reel-layout { display:grid; grid-template-columns:minmax(240px, 0.8fr) minmax(0, 1.8fr); gap:18px; margin-top:16px; }
+    .daily-reel-list { display:flex; flex-direction:column; gap:8px; max-height:430px; overflow:auto; }
+    .daily-reel-entry { width:100%; padding:12px; border:1px solid #e2e8f0; border-radius:12px; background:white; text-align:left; cursor:pointer; }
+    .daily-reel-entry.active { border-color:#a78bfa; background:#faf5ff; }
+    @media (max-width: 760px) { .daily-reel-layout { grid-template-columns:1fr; } }
     @media (max-width: 980px) {
       .layout { grid-template-columns: 1fr; }
       .form-row { grid-template-columns: 1fr; }
@@ -172,6 +177,44 @@
         <button type="button" class="btn btn-logout" onclick="adminLogout()">Logout</button>
       </div>
     </div>
+
+    <section class="card" style="margin-bottom:22px;">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap;">
+        <div>
+          <h2>Daily Reel Drafts</h2>
+          <p class="lead" style="margin-bottom:4px;">A new draft is prepared each day at 9:00 AM IST, rotating through English tips, student showcases, writing, speaking, and academy moments. Drafts stay private for your review; nothing is posted automatically.</p>
+          <small id="dailyReelStatus" class="helper">Loading your daily drafts…</small>
+        </div>
+        <div class="actions">
+          <button type="button" class="btn btn-primary" id="generateDailyReelBtn" onclick="generateDailyReelNow()">Generate Today’s Draft</button>
+          <button type="button" class="btn btn-secondary" onclick="loadDailyReelDrafts()">Refresh</button>
+        </div>
+      </div>
+      <div class="daily-reel-layout">
+        <div>
+          <h3>Recent Drafts</h3>
+          <div id="dailyReelDraftList" class="daily-reel-list"><p class="empty">No daily drafts yet.</p></div>
+        </div>
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+            <h3 style="margin:0;">Review & Edit</h3>
+            <div class="actions">
+              <button type="button" class="btn btn-secondary" id="saveDailyReelBtn" onclick="saveDailyReelDraft('draft')" style="display:none;">Save Draft</button>
+              <button type="button" class="btn btn-save" id="approveDailyReelBtn" onclick="saveDailyReelDraft('approved')" style="display:none;">Mark Reviewed</button>
+            </div>
+          </div>
+          <input type="hidden" id="dailyReelId">
+          <p id="dailyReelReviewMeta" class="helper" style="margin-bottom:12px;">Choose a draft from the list, or generate today’s draft.</p>
+          <div class="form-group"><label for="dailyReelTitle">Title</label><input id="dailyReelTitle" placeholder="Daily reel title"></div>
+          <div class="form-group"><label for="dailyReelHook">Opening Hook</label><textarea id="dailyReelHook" rows="2" placeholder="First line to catch attention"></textarea></div>
+          <div class="form-group"><label for="dailyReelVoiceover">Voiceover Script</label><textarea id="dailyReelVoiceover" rows="6" placeholder="Short, warm teaching script"></textarea></div>
+          <div class="form-group"><label for="dailyReelCaption">Caption</label><textarea id="dailyReelCaption" rows="5" placeholder="Instagram caption"></textarea></div>
+          <div class="form-group"><label for="dailyReelHashtags">Hashtags</label><input id="dailyReelHashtags" placeholder="#EnglishLearning"></div>
+          <div class="form-group"><label for="dailyReelScenePlan">Scene Plan</label><textarea id="dailyReelScenePlan" rows="8" placeholder="Scene-by-scene visual and on-screen text plan"></textarea></div>
+          <div class="form-group"><label for="dailyReelEditingNotes">Editing Notes</label><textarea id="dailyReelEditingNotes" rows="3" placeholder="Pacing, visuals, and branding"></textarea></div>
+        </div>
+      </div>
+    </section>
 
     <div class="layout">
       <div class="stack">
@@ -413,6 +456,128 @@
     let currentSocialMediaProject = null;
     let socialSourceUpload = null;
     let socialMusicUpload = null;
+    let dailyReelDrafts = [];
+    let currentDailyReel = null;
+
+    function dailyReelAdminPassword(forcePrompt = false) {
+      let password = sessionStorage.getItem('learningLabAdminPassword') || '';
+      if (!password || forcePrompt) {
+        password = window.prompt('Enter your admin password to manage daily reel drafts:') || '';
+        if (password) sessionStorage.setItem('learningLabAdminPassword', password);
+      }
+      return password;
+    }
+
+    function dailyReelHeaders(json = false) {
+      const headers = { 'x-admin-password': dailyReelAdminPassword() };
+      if (json) headers['Content-Type'] = 'application/json';
+      return headers;
+    }
+
+    async function dailyReelRequest(url, options = {}) {
+      let response = await fetch(url, { ...options, headers: { ...dailyReelHeaders(Boolean(options.body)), ...(options.headers || {}) } });
+      if (response.status === 401) {
+        sessionStorage.removeItem('learningLabAdminPassword');
+        response = await fetch(url, { ...options, headers: { ...dailyReelHeaders(true), ...(options.headers || {}) } });
+      }
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || 'Could not complete the daily reel request.');
+      return data;
+    }
+
+    function renderDailyReelDrafts() {
+      const container = document.getElementById('dailyReelDraftList');
+      if (!dailyReelDrafts.length) {
+        container.innerHTML = '<p class="empty">No daily drafts yet. Generate today’s first draft to start the queue.</p>';
+        return;
+      }
+      container.innerHTML = dailyReelDrafts.map((draft) => `
+        <button type="button" class="daily-reel-entry ${currentDailyReel && String(currentDailyReel.id) === String(draft.id) ? 'active' : ''}" onclick="openDailyReelDraft('${draft.id}')">
+          <strong>${escapeHtmlInline(draft.title)}</strong>
+          <div style="font-size:.82rem;color:#64748b;margin-top:4px;">${escapeHtmlInline(draft.reel_date)} · ${escapeHtmlInline(draft.category.replace(/_/g, ' '))}</div>
+          <span class="badge" style="margin-top:7px;">${escapeHtmlInline(draft.status)}</span>
+        </button>`).join('');
+    }
+
+    function openDailyReelDraft(draftId) {
+      const draft = dailyReelDrafts.find((item) => String(item.id) === String(draftId));
+      if (!draft) return;
+      currentDailyReel = draft;
+      document.getElementById('dailyReelId').value = draft.id;
+      document.getElementById('dailyReelTitle').value = draft.title || '';
+      document.getElementById('dailyReelHook').value = draft.hook || '';
+      document.getElementById('dailyReelVoiceover').value = draft.voiceover || '';
+      document.getElementById('dailyReelCaption').value = draft.caption || '';
+      document.getElementById('dailyReelHashtags').value = draft.hashtags || '';
+      document.getElementById('dailyReelScenePlan').value = JSON.stringify(draft.scene_plan || [], null, 2);
+      document.getElementById('dailyReelEditingNotes').value = draft.editing_notes || '';
+      document.getElementById('dailyReelReviewMeta').textContent = `${draft.reel_date} · ${String(draft.category || '').replace(/_/g, ' ')} · ${draft.status === 'approved' ? 'Reviewed' : 'Needs review'}`;
+      document.getElementById('saveDailyReelBtn').style.display = 'inline-flex';
+      document.getElementById('approveDailyReelBtn').style.display = draft.status === 'approved' ? 'none' : 'inline-flex';
+      renderDailyReelDrafts();
+    }
+
+    async function loadDailyReelDrafts() {
+      const status = document.getElementById('dailyReelStatus');
+      try {
+        const data = await dailyReelRequest('/api/admin/social-media/daily-reels');
+        dailyReelDrafts = Array.isArray(data) ? data : [];
+        status.textContent = `${dailyReelDrafts.length} saved daily draft${dailyReelDrafts.length === 1 ? '' : 's'}.`;
+        renderDailyReelDrafts();
+        if (currentDailyReel) {
+          const latest = dailyReelDrafts.find((item) => String(item.id) === String(currentDailyReel.id));
+          if (latest) openDailyReelDraft(latest.id);
+        }
+      } catch (err) {
+        status.textContent = err.message;
+        document.getElementById('dailyReelDraftList').innerHTML = `<p class="empty" style="color:#dc2626;">${escapeHtmlInline(err.message)}</p>`;
+      }
+    }
+
+    async function generateDailyReelNow() {
+      const btn = document.getElementById('generateDailyReelBtn');
+      btn.disabled = true;
+      btn.textContent = 'Generating…';
+      document.getElementById('dailyReelStatus').textContent = 'Creating today’s educational reel draft…';
+      try {
+        const data = await dailyReelRequest('/api/admin/social-media/daily-reels/generate-today', { method: 'POST' });
+        await loadDailyReelDrafts();
+        if (data.draft) openDailyReelDraft(data.draft.id);
+        document.getElementById('dailyReelStatus').textContent = 'Today’s draft is ready for your review. It has not been posted.';
+      } catch (err) {
+        document.getElementById('dailyReelStatus').textContent = err.message;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Generate Today’s Draft';
+      }
+    }
+
+    async function saveDailyReelDraft(status) {
+      const draftId = document.getElementById('dailyReelId').value;
+      if (!draftId) return;
+      let scenePlan;
+      try { scenePlan = JSON.parse(document.getElementById('dailyReelScenePlan').value || '[]'); }
+      catch (_) { alert('Scene Plan must be valid JSON.'); return; }
+      if (!Array.isArray(scenePlan)) { alert('Scene Plan must be a JSON array.'); return; }
+      try {
+        const data = await dailyReelRequest(`/api/admin/social-media/daily-reels/${encodeURIComponent(draftId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            title: document.getElementById('dailyReelTitle').value,
+            hook: document.getElementById('dailyReelHook').value,
+            voiceover: document.getElementById('dailyReelVoiceover').value,
+            caption: document.getElementById('dailyReelCaption').value,
+            hashtags: document.getElementById('dailyReelHashtags').value,
+            scene_plan: scenePlan,
+            editing_notes: document.getElementById('dailyReelEditingNotes').value,
+            status
+          })
+        });
+        await loadDailyReelDrafts();
+        if (data.draft) openDailyReelDraft(data.draft.id);
+        document.getElementById('dailyReelStatus').textContent = status === 'approved' ? 'Marked reviewed. It is still a draft and has not been posted.' : 'Draft saved.';
+      } catch (err) { alert(err.message); }
+    }
 
     function hasPersistentAdminLogin() {
       return localStorage.getItem(ADMIN_LOGIN_KEY) === '1';
@@ -832,6 +997,7 @@
         return;
       }
       await loadConfig();
+      await loadDailyReelDrafts();
       await loadSocialMediaProjects();
       document.getElementById('socialSourceFile').addEventListener('change', handleSocialMediaFileSelection);
       document.getElementById('socialMusicFile').addEventListener('change', handleSocialMusicSelection);

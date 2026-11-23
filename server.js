@@ -1976,6 +1976,121 @@ function requirePolicyAdmin(req, res, next) {
   if (!ADMIN_PASSWORD || req.headers['x-admin-password'] !== ADMIN_PASSWORD) return res.status(401).json({ error: 'Admin authentication required' });
   next();
 }
+let dailyReelTableReady = false;
+async function ensureDailyReelTable() {
+  if (dailyReelTableReady) return;
+  await ensureDatabaseSchemaInitialized();
+  await pool.query(`CREATE TABLE IF NOT EXISTS social_media_daily_reels (
+    id BIGSERIAL PRIMARY KEY,
+    reel_date DATE NOT NULL UNIQUE,
+    category TEXT NOT NULL,
+    title TEXT NOT NULL,
+    hook TEXT NOT NULL,
+    voiceover TEXT NOT NULL,
+    caption TEXT NOT NULL,
+    hashtags TEXT NOT NULL DEFAULT '',
+    scene_plan JSONB NOT NULL DEFAULT '[]'::jsonb,
+    editing_notes TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','approved')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`);
+  const roleResult = await pool.query("SELECT rolname FROM pg_roles WHERE rolname = 'service_role'");
+  if (roleResult.rows.length) {
+    await pool.query('ALTER TABLE social_media_daily_reels ENABLE ROW LEVEL SECURITY');
+    await pool.query('DROP POLICY IF EXISTS "Service role only" ON social_media_daily_reels');
+    await pool.query('CREATE POLICY "Service role only" ON social_media_daily_reels FOR ALL TO service_role USING (true) WITH CHECK (true)');
+  }
+  dailyReelTableReady = true;
+}
+
+const DAILY_REEL_CATEGORIES = [
+  { key: 'teaching_tip', label: 'Quick English Tip' },
+  { key: 'student_showcase', label: 'Student Showcase' },
+  { key: 'teaching_tip', label: 'Vocabulary or Grammar' },
+  { key: 'academy_update', label: 'Academy Learning Moment' },
+  { key: 'teaching_tip', label: 'Speaking and Communication' },
+  { key: 'student_showcase', label: 'Student Writing Moment' },
+  { key: 'teaching_tip', label: 'Writing Improvement' }
+];
+
+function getDailyReelCategory(date = new Date()) {
+  const dayNumber = Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000);
+  return DAILY_REEL_CATEGORIES[((dayNumber % DAILY_REEL_CATEGORIES.length) + DAILY_REEL_CATEGORIES.length) % DAILY_REEL_CATEGORIES.length];
+}
+
+async function generateDailyReelDraft(forDate = new Date()) {
+  await ensureDailyReelTable();
+  const dateParts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(forDate);
+  const dateFields = Object.fromEntries(dateParts.map((part) => [part.type, part.value]));
+  const dateText = `${dateFields.year}-${dateFields.month}-${dateFields.day}`;
+  const existing = await pool.query('SELECT * FROM social_media_daily_reels WHERE reel_date = $1::date', [dateText]);
+  if (existing.rows[0]) return existing.rows[0];
+  const groqKey = process.env.GROQ_API_KEY;
+  if (!groqKey) throw new Error('GROQ_API_KEY is not configured on the server, so today’s reel draft could not be generated.');
+
+  const category = getDailyReelCategory(forDate);
+  const prior = await pool.query('SELECT title, hook FROM social_media_daily_reels ORDER BY reel_date DESC LIMIT 30');
+  const avoid = prior.rows.map((row, index) => `${index + 1}. ${row.title}: ${row.hook}`).join('\n') || 'None yet.';
+  const prompt = `Create one original Instagram Reel script for Fluent Feathers Academy, an English learning academy for children.\nToday's content category: ${category.label}.\nBrand style from the academy's own examples: bright and child-friendly; warm, encouraging, practical teaching; short on-screen text; show real learning progress when appropriate; use simple examples and a gentle invitation to save, share, follow, or message. Mix quick vocabulary/grammar/speaking/writing lessons, student showcases, and academy learning moments. Do not invent a student's name, quote, achievement, or footage; use generic classroom/worksheet/illustration directions unless real supplied material exists. Teach accurately and make the key takeaway immediately useful. Avoid repeating or closely paraphrasing these recent topics:\n${avoid}\nReturn only a valid JSON object with fields: title (short), hook (one spoken/on-screen opening line), voiceover (natural 20-30 second narration), caption (warm Instagram caption with a clear useful takeaway and soft CTA), hashtags (space-separated, 5-8 relevant tags), scene_plan (array of 4-6 objects with duration_seconds, visual, on_screen_text, voiceover), editing_notes (brief pacing, visual, and branding guidance). No markdown.`;
+  groqUsageTracker.recordCall();
+  const response = await axios.post('https://api.groq.com/openai/v1/chat/completions', {
+    model: GROQ_TEXT_MODEL,
+    messages: [{ role: 'user', content: prompt }],
+    temperature: 0.8,
+    max_tokens: 1500
+  }, { headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${groqKey}` }, timeout: 45000 });
+  const raw = String(response.data.choices?.[0]?.message?.content || '').trim();
+  const start = raw.indexOf('{');
+  const end = raw.lastIndexOf('}');
+  if (start < 0 || end <= start) throw new Error('The AI returned an invalid reel draft. Please try generating it again.');
+  const draft = JSON.parse(raw.slice(start, end + 1));
+  for (const field of ['title', 'hook', 'voiceover', 'caption']) {
+    if (!String(draft[field] || '').trim()) throw new Error(`The AI reel draft is missing ${field}. Please try again.`);
+  }
+  const saved = await pool.query(`INSERT INTO social_media_daily_reels
+    (reel_date, category, title, hook, voiceover, caption, hashtags, scene_plan, editing_notes)
+    VALUES ($1::date,$2,$3,$4,$5,$6,$7,$8::jsonb,$9)
+    ON CONFLICT (reel_date) DO NOTHING RETURNING *`, [dateText, category.key, String(draft.title).trim(), String(draft.hook).trim(), String(draft.voiceover).trim(), String(draft.caption).trim(), String(draft.hashtags || '').trim(), JSON.stringify(Array.isArray(draft.scene_plan) ? draft.scene_plan : []), String(draft.editing_notes || '').trim()]);
+  if (saved.rows[0]) return saved.rows[0];
+  const raced = await pool.query('SELECT * FROM social_media_daily_reels WHERE reel_date = $1::date', [dateText]);
+  return raced.rows[0];
+}
+
+app.get('/api/admin/social-media/daily-reels', requirePolicyAdmin, async (req, res) => {
+  try {
+    await ensureDailyReelTable();
+    const result = await pool.query('SELECT * FROM social_media_daily_reels ORDER BY reel_date DESC LIMIT 30');
+    res.json(result.rows);
+  } catch (err) { res.status(500).json({ error: err.message || 'Could not load daily reel drafts.' }); }
+});
+
+app.post('/api/admin/social-media/daily-reels/generate-today', requirePolicyAdmin, async (req, res) => {
+  try {
+    const draft = await generateDailyReelDraft();
+    res.json({ draft });
+  } catch (err) { res.status(503).json({ error: err.message || 'Could not generate today’s reel draft.' }); }
+});
+
+app.put('/api/admin/social-media/daily-reels/:id', requirePolicyAdmin, async (req, res) => {
+  try {
+    await ensureDailyReelTable();
+    const { title, hook, voiceover, caption, hashtags, scene_plan, editing_notes, status } = req.body || {};
+    if (!String(title || '').trim() || !String(hook || '').trim() || !String(voiceover || '').trim() || !String(caption || '').trim()) {
+      return res.status(400).json({ error: 'Title, hook, voiceover, and caption are required.' });
+    }
+    if (!['draft', 'approved'].includes(status || 'draft')) return res.status(400).json({ error: 'Invalid draft status.' });
+    const result = await pool.query(`UPDATE social_media_daily_reels SET title=$1, hook=$2, voiceover=$3, caption=$4, hashtags=$5, scene_plan=$6::jsonb, editing_notes=$7, status=$8, updated_at=NOW() WHERE id=$9 RETURNING *`, [String(title).trim(), String(hook).trim(), String(voiceover).trim(), String(caption).trim(), String(hashtags || '').trim(), JSON.stringify(Array.isArray(scene_plan) ? scene_plan : []), String(editing_notes || '').trim(), status || 'draft', req.params.id]);
+    if (!result.rows[0]) return res.status(404).json({ error: 'Daily reel draft not found.' });
+    res.json({ draft: result.rows[0] });
+  } catch (err) { res.status(500).json({ error: err.message || 'Could not save the reel draft.' }); }
+});
+
+cron.schedule('0 9 * * *', async () => {
+  try { await generateDailyReelDraft(); console.log('Daily social reel draft ready.'); }
+  catch (err) { console.error('Daily social reel draft generation failed:', err.message); }
+}, { timezone: 'Asia/Kolkata' });
+
 const DEFAULT_POLICY_SECTIONS = [
   { title:'Fixed Class Schedule', content:'Class days and timings are fixed and cannot be changed regularly. If your child is unavailable, please cancel the class through the portal. Rescheduling requests will not be accommodated except in exceptional circumstances.' },
   { title:'Class Cancellation', content:'Please cancel the class or inform us at least 2–3 hours in advance. Late cancellations or no-shows will be treated as attended classes, and the session will be considered used.' },
