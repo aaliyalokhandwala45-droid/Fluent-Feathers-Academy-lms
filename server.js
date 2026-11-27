@@ -27912,7 +27912,7 @@ app.post('/api/admin/learning-lab/generate-content', async (req, res) => {
     spelling: {
       table: 'spelling_words',
       valueColumn: 'word',
-      instruction: 'Create exactly 10 age-appropriate spelling bee words. Return a JSON array of objects with word, clue, example_sentence, and category. The example sentence must use the word naturally.'
+      instruction: 'Create exactly 10 age-appropriate spelling bee words. Return a JSON object with an items array. Each item must contain word, clue, example_sentence, and category. The example sentence must use the word naturally.'
     },
     speaking: {
       table: 'speaking_topics',
@@ -27947,25 +27947,45 @@ app.post('/api/admin/learning-lab/generate-content', async (req, res) => {
           )
         : { rows: [] };
       const existingValues = [...existingResult.rows, ...archivedWords.rows].map(row => row.value).filter(Boolean);
-      const prompt = `You create high-quality English learning material for children.\nAge group: ${contentAgeGroup}. Difficulty: ${difficulty[contentAgeGroup]}.\nAvailability date: ${availableOn}.\n${contentConfig.instruction}\nDo not repeat or closely rephrase any existing material below.\nExisting material to avoid:\n${existingValues.length ? existingValues.slice(0, 100).map((value, index) => `${index + 1}. ${value}`).join('\n') : 'None'}\nReturn only valid JSON, without markdown fences or commentary.`;
+      const prompt = `You create high-quality English learning material for children.\nAge group: ${contentAgeGroup}. Difficulty: ${difficulty[contentAgeGroup]}.\nAvailability date: ${availableOn}.\n${contentConfig.instruction}\nDo not repeat or closely rephrase any existing material below.\nExisting material to avoid:\n${existingValues.length ? existingValues.slice(0, 100).map((value, index) => `${index + 1}. ${value}`).join('\n') : 'None'}\nReturn one valid JSON object only. Do not use markdown fences or add commentary.`;
 
-      groqUsageTracker.recordCall();
-      const response = await axios.post(
-        'https://api.groq.com/openai/v1/chat/completions',
-        {
-          model: GROQ_TEXT_MODEL,
-          messages: [{ role: 'user', content: prompt }],
-          temperature: 0.75,
-          max_tokens: type === 'spelling' ? 1400 : 1200
-        },
-        { headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${groqKey}` }, timeout: 45000 }
-      );
+      let parsed = null;
+      let parseError = null;
+      for (let attempt = 1; attempt <= 2 && !parsed; attempt++) {
+        groqUsageTracker.recordCall();
+        const response = await axios.post(
+          'https://api.groq.com/openai/v1/chat/completions',
+          {
+            model: GROQ_TEXT_MODEL,
+            messages: [{ role: 'user', content: attempt === 1 ? prompt : `${prompt}\nYour previous reply could not be parsed. Ensure the entire reply is valid JSON and includes every required field.` }],
+            response_format: { type: 'json_object' },
+            temperature: 0.75,
+            max_tokens: type === 'spelling' ? 2200 : 1800
+          },
+          { headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${groqKey}` }, timeout: 60000 }
+        );
 
-      const rawContent = String(response.data.choices?.[0]?.message?.content || '').trim();
-      const opening = type === 'spelling' ? rawContent.indexOf('[') : rawContent.indexOf('{');
-      const closing = type === 'spelling' ? rawContent.lastIndexOf(']') : rawContent.lastIndexOf('}');
-      if (opening < 0 || closing <= opening) throw new Error('The AI returned an empty or invalid response. Please try again.');
-      const parsed = JSON.parse(rawContent.slice(opening, closing + 1));
+        const choice = response.data.choices?.[0] || {};
+        const rawContent = String(choice.message?.content || '').trim();
+        if (!rawContent) {
+          parseError = new Error(`The AI returned an empty reply${choice.finish_reason ? ` (${choice.finish_reason})` : ''}.`);
+          continue;
+        }
+        const unfenced = rawContent.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+        try {
+          parsed = JSON.parse(unfenced);
+        } catch (err) {
+          parseError = err;
+          const opening = unfenced.indexOf('{');
+          const closing = unfenced.lastIndexOf('}');
+          if (opening >= 0 && closing > opening) {
+            try { parsed = JSON.parse(unfenced.slice(opening, closing + 1)); }
+            catch (nestedErr) { parseError = nestedErr; }
+          }
+        }
+        if (!parsed) console.warn(`Learning Lab ${type} JSON parse attempt ${attempt} failed:`, parseError?.message || 'invalid JSON');
+      }
+      if (!parsed) throw new Error('The AI service returned invalid content twice. Please try again in a moment.');
       const generatedItems = type === 'spelling' ? (Array.isArray(parsed) ? parsed : parsed.items) : [parsed];
       if (!Array.isArray(generatedItems) || !generatedItems.length) {
         throw new Error('The AI did not return usable content. Please try again.');
