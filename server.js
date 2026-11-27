@@ -4186,6 +4186,7 @@ async function runMigrations() {
       await executeQuery(`ALTER TABLE spelling_words ADD COLUMN IF NOT EXISTS available_on DATE`);
       await executeQuery(`ALTER TABLE speaking_topics ADD COLUMN IF NOT EXISTS available_on DATE`);
       await executeQuery(`ALTER TABLE writing_prompts ADD COLUMN IF NOT EXISTS available_on DATE`);
+      await executeQuery(`ALTER TABLE students ADD COLUMN IF NOT EXISTS learning_hub_blocked BOOLEAN NOT NULL DEFAULT false`);
       await executeQuery(`ALTER TABLE spelling_words ADD COLUMN IF NOT EXISTS generated_by_ai BOOLEAN NOT NULL DEFAULT false`);
       await executeQuery(`UPDATE spelling_words SET generated_by_ai = true WHERE available_on IS NOT NULL AND generated_by_ai = false`);
       await executeQuery(`CREATE INDEX IF NOT EXISTS idx_spelling_words_available ON spelling_words(age_group, available_on, active)`);
@@ -8768,6 +8769,38 @@ cron.schedule('5 0 * * *', async () => {
   }
 });
 
+// Prepare fresh Learning Lab material each morning (India time). The API
+// generation endpoint supports all age groups for spelling and one age group
+// per speaking/writing request.
+cron.schedule('0 9 * * *', async () => {
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+  const baseUrl = `http://127.0.0.1:${PORT}`;
+  try {
+    const ageGroups = ['young', 'intermediate', 'advanced'];
+    const spellingCounts = await pool.query(`SELECT age_group, COUNT(*)::int AS count
+      FROM spelling_words WHERE active=true AND available_on=$1::date AND generated_by_ai=true GROUP BY age_group`, [today]);
+    const spellingByAge = Object.fromEntries(spellingCounts.rows.map(row => [row.age_group, row.count]));
+    const requests = [];
+    if (!ageGroups.every(age => spellingByAge[age] === 10)) requests.push({ type: 'spelling', age_group: 'young' });
+    for (const age_group of ageGroups) {
+      const [speaking, writing] = await Promise.all([
+        pool.query(`SELECT 1 FROM speaking_topics WHERE age_group=$1 AND available_on=$2::date AND active=true AND approved_by_admin=true LIMIT 1`, [age_group, today]),
+        pool.query(`SELECT 1 FROM writing_prompts WHERE age_group=$1 AND available_on=$2::date AND active=true AND approved_by_admin=true LIMIT 1`, [age_group, today])
+      ]);
+      if (!speaking.rows.length) requests.push({ type: 'speaking', age_group });
+      if (!writing.rows.length) requests.push({ type: 'writing', age_group });
+    }
+    for (const item of requests) {
+      const response = await axios.post(`${baseUrl}/api/admin/learning-lab/generate-content`, {
+        ...item, available_on: today, scheduled: true
+      }, { timeout: 180000 });
+      console.log(`Learning Lab ${item.type} ready for ${item.age_group} on ${today}: ${response.data.items?.length || 0} item(s)`);
+    }
+  } catch (err) {
+    console.error('Learning Lab daily generation failed:', err.response?.data?.error || err.message);
+  }
+}, { timezone: 'Asia/Kolkata' });
+
 // Expire any paid-session balance that remains three months after the latest payment.
 async function expireUnusedPaidSessions({ throwOnError = false } = {}) {
   try {
@@ -9238,31 +9271,60 @@ cron.schedule('30 5 * * *', async () => {
   timezone: 'UTC'
 });
 
-// Generate pending AI quiz questions daily at 04:00 UTC (for next day, allowing admin approval time)
-cron.schedule('0 4 * * *', async () => {
+// Generate and publish today's AI quiz at 9:00 AM India time. Any questions
+// prepared manually for today are included and approved with the scheduled run.
+cron.schedule('0 9 * * *', async () => {
+  const quizDate = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit'
+  }).format(new Date());
   try {
-    console.log('🤖 Auto-generating AI pending quiz questions for tomorrow...');
-    const tomorrow = new Date();
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    const tomorrowDate = tomorrow.toISOString().split('T')[0];
-    
-    // Check if pending questions already exist for tomorrow
-    const existing = await pool.query(
-      'SELECT COUNT(*) as count FROM pending_quiz_questions WHERE quiz_date = $1',
-      [tomorrowDate]
-    );
-    
-    if (existing.rows[0].count === 0) {
-      await generatePendingQuizQuestions(tomorrowDate);
-      console.log('✅ AI questions generated for tomorrow pending approval');
-    } else {
-      console.log('ℹ️ Pending questions already exist for tomorrow');
+    console.log(`🤖 Preparing today's AI daily quiz for ${quizDate}...`);
+    const alreadyPublished = await pool.query('SELECT id FROM daily_quizzes WHERE quiz_date=$1 LIMIT 1', [quizDate]);
+    if (alreadyPublished.rows.length) {
+      console.log(`Daily quiz already published for ${quizDate}; leaving it unchanged.`);
+      return;
     }
+
+    const levels = ['beginner', 'intermediate', 'advanced'];
+    const counts = await pool.query(`SELECT level, COUNT(*)::int AS count
+      FROM pending_quiz_questions WHERE quiz_date=$1 AND status IN ('pending','approved') GROUP BY level`, [quizDate]);
+    const countByLevel = Object.fromEntries(counts.rows.map(row => [row.level, row.count]));
+    const targetCountByLevel = Object.fromEntries(levels.map(level => [level, Math.max(0, DAILY_QUIZ_QUESTION_COUNT - (countByLevel[level] || 0))]));
+    if (Object.values(targetCountByLevel).some(count => count > 0)) {
+      await generatePendingQuizQuestions(quizDate, levels, { targetCountByLevel });
+    }
+
+    const questionsByLevel = {};
+    for (const level of levels) {
+      const result = await pool.query(`SELECT * FROM pending_quiz_questions
+        WHERE quiz_date=$1 AND level=$2 AND status IN ('pending','approved')
+        ORDER BY CASE WHEN status='approved' THEN 0 ELSE 1 END, id LIMIT $3`,
+      [quizDate, level, DAILY_QUIZ_QUESTION_COUNT]);
+      if (result.rows.length < DAILY_QUIZ_QUESTION_COUNT) {
+        throw new Error(`Only ${result.rows.length}/${DAILY_QUIZ_QUESTION_COUNT} questions ready for ${level}; quiz was not published.`);
+      }
+      questionsByLevel[level] = result.rows.map(question => ({
+        id: question.id,
+        question_text: question.question_text,
+        options: question.options,
+        category: question.category,
+        explanation: question.explanation,
+        correct_answer: question.correct_answer
+      }));
+      await pool.query(`UPDATE pending_quiz_questions SET status='approved', approved_at=COALESCE(approved_at, CURRENT_TIMESTAMP)
+        WHERE id = ANY($1::int[])`, [result.rows.map(question => question.id)]);
+    }
+
+    await pool.query(`INSERT INTO daily_quizzes (quiz_date, beginner_questions, intermediate_questions, advanced_questions)
+      VALUES ($1,$2::jsonb,$3::jsonb,$4::jsonb)
+      ON CONFLICT (quiz_date) DO NOTHING`, [quizDate,
+      JSON.stringify(questionsByLevel.beginner), JSON.stringify(questionsByLevel.intermediate), JSON.stringify(questionsByLevel.advanced)]);
+    console.log(`✅ Today's quiz is live for all levels: ${quizDate}`);
   } catch (err) {
-    console.error('❌ Error generating AI pending quiz questions:', err);
+    console.error(`❌ Daily AI quiz generation failed for ${quizDate}:`, err);
   }
 }, {
-  timezone: 'UTC'
+  timezone: 'Asia/Kolkata'
 });
 
 // Function to generate daily quiz
@@ -9303,6 +9365,17 @@ async function generateDailyQuiz() {
   for (const level of levels) {
     const questions = [];
     const selectedIds = new Set();
+    // The legacy question-bank generator must avoid every question used in
+    // earlier published quizzes, not just yesterday's IDs.
+    const historicalQuestionTexts = await getHistoricalQuizQuestionTexts(null, today, pool, { limit: 10000 });
+    const addUniqueBankQuestion = (question) => {
+      const normalized = normalizeQuizQuestionText(question?.question_text);
+      if (!normalized || isQuizQuestionTooSimilar(question.question_text, historicalQuestionTexts)) return false;
+      historicalQuestionTexts.add(normalized);
+      const similarityKey = getQuizQuestionSimilarityKey(question.question_text);
+      if (similarityKey) historicalQuestionTexts.add(similarityKey);
+      return true;
+    };
     const excludedIds = yesterdayIds[level].length > 0 ? yesterdayIds[level] : [];
     const categories = getQuizAllowedCategoriesForLevel(level);
 
@@ -9318,7 +9391,7 @@ async function generateDailyQuiz() {
       query += ' ORDER BY RANDOM() LIMIT 2';
       const categoryQuestions = await pool.query(query, params);
       for (const q of categoryQuestions.rows) {
-        if (!selectedIds.has(q.id)) {
+        if (!selectedIds.has(q.id) && addUniqueBankQuestion(q)) {
           selectedIds.add(q.id);
           questions.push(q);
         }
@@ -9358,7 +9431,7 @@ async function generateDailyQuiz() {
           : [level, QUIZ_EXCLUDED_CATEGORIES, selectedIdsArray, limitRemaining, categories]
       );
       for (const q of result.rows) {
-        if (!selectedIds.has(q.id)) {
+        if (!selectedIds.has(q.id) && addUniqueBankQuestion(q)) {
           selectedIds.add(q.id);
           questions.push(q);
         }
@@ -9379,7 +9452,7 @@ async function generateDailyQuiz() {
         [level, QUIZ_EXCLUDED_CATEGORIES, 10 - questions.length, categories]
       );
       for (const q of secondFallback.rows) {
-        if (!selectedIds.has(q.id)) {
+        if (!selectedIds.has(q.id) && addUniqueBankQuestion(q)) {
           selectedIds.add(q.id);
           questions.push(q);
         }
@@ -9918,7 +9991,7 @@ async function getHistoricalQuizQuestionTexts(level = null, quizDate = null, db 
   const seen = new Set();
   const normalizedLevel = level ? normalizeStudentQuizLevel(level) : null;
   const includeQuestionBank = options.includeQuestionBank === true;
-  const limit = Number.isInteger(options.limit) ? Math.max(1, options.limit) : 120;
+  const limit = Number.isInteger(options.limit) ? Math.max(1, options.limit) : 10000;
 
   const dailyResult = await db.query(
     `SELECT beginner_questions, intermediate_questions, advanced_questions
@@ -9974,7 +10047,7 @@ async function getHistoricalQuizOptionSets(level = null, quizDate = null, db = p
   const seen = new Set();
   const normalizedLevel = level ? normalizeStudentQuizLevel(level) : null;
   const includeQuestionBank = options.includeQuestionBank === true;
-  const limit = Number.isInteger(options.limit) ? Math.max(1, options.limit) : 120;
+  const limit = Number.isInteger(options.limit) ? Math.max(1, options.limit) : 10000;
 
   const dailyResult = await db.query(
     `SELECT beginner_questions, intermediate_questions, advanced_questions
@@ -10030,7 +10103,7 @@ async function getHistoricalQuizFreshnessTerms(level = null, quizDate = null, db
   const seen = new Set();
   const normalizedLevel = level ? normalizeStudentQuizLevel(level) : null;
   const includeQuestionBank = options.includeQuestionBank === true;
-  const limit = Number.isInteger(options.limit) ? Math.max(1, options.limit) : 120;
+  const limit = Number.isInteger(options.limit) ? Math.max(1, options.limit) : 10000;
 
   const dailyResult = await db.query(
     `SELECT beginner_questions, intermediate_questions, advanced_questions
@@ -10681,9 +10754,9 @@ async function generateQuizQuestionsWithAI(level, count = 10, options = {}) {
     .join('\n');
 
   const preferredCategories = getQuizAllowedCategoriesForLevel(level);
-  const historicalTexts = await getHistoricalQuizQuestionTexts(level, quizDate, pool, { limit: 365, includeQuestionBank: true });
-  const historicalOptionSets = await getHistoricalQuizOptionSets(level, quizDate, pool, { limit: 365, includeQuestionBank: true });
-  const historicalFreshnessTerms = await getHistoricalQuizFreshnessTerms(level, quizDate, pool, { limit: 365, includeQuestionBank: false });
+  const historicalTexts = await getHistoricalQuizQuestionTexts(level, quizDate, pool, { limit: 10000, includeQuestionBank: true });
+  const historicalOptionSets = await getHistoricalQuizOptionSets(level, quizDate, pool, { limit: 10000, includeQuestionBank: true });
+  const historicalFreshnessTerms = await getHistoricalQuizFreshnessTerms(level, quizDate, pool, { limit: 10000, includeQuestionBank: false });
   for (const text of excludeTexts) {
     addQuizQuestionTextToSet(historicalTexts, text);
     addQuizFreshnessTermsToSet(historicalFreshnessTerms, text);
@@ -10925,7 +10998,7 @@ async function getFallbackPendingQuizQuestions(level, count, options = {}) {
   if (!count || count <= 0) return [];
 
   const { quizDate = null, excludeTexts = new Set() } = options;
-  const historicalTexts = await getHistoricalQuizQuestionTexts(null, quizDate);
+  const historicalTexts = await getHistoricalQuizQuestionTexts(null, quizDate, pool, { limit: 10000 });
   for (const text of excludeTexts) {
     const normalized = normalizeQuizQuestionText(text);
     if (normalized) historicalTexts.add(normalized);
@@ -11424,7 +11497,9 @@ async function getLocalGeneratedQuizQuestions(level, count, options = {}) {
 async function getLastResortLocalQuizQuestions(level, count, options = {}) {
   if (!count || count <= 0) return [];
   const { quizDate = null, excludeTexts = new Set() } = options;
-  const existingTexts = new Set();
+  // Last-resort templates previously bypassed historical de-duplication and
+  // were the main source of repeated daily questions when AI generation failed.
+  const existingTexts = await getHistoricalQuizQuestionTexts(null, quizDate, pool, { limit: 10000 });
   for (const text of excludeTexts) {
     addQuizQuestionTextToSet(existingTexts, text);
   }
@@ -11438,7 +11513,7 @@ async function getLastResortLocalQuizQuestions(level, count, options = {}) {
     const candidate = createLocalQuizQuestion(level, category, seedBase + i + 1);
     const normalized = normalizeQuizQuestionText(candidate.question_text);
     const similarityKey = getQuizQuestionSimilarityKey(candidate.question_text);
-    if (!normalized || existingTexts.has(normalized) || existingTexts.has(similarityKey) || isQuizQuestionBelowLevel(level, candidate)) {
+    if (!normalized || existingTexts.has(normalized) || existingTexts.has(similarityKey) || isQuizQuestionTooSimilar(candidate.question_text, existingTexts) || isQuizQuestionBelowLevel(level, candidate)) {
       continue;
     }
     existingTexts.add(normalized);
@@ -26909,11 +26984,12 @@ async function getLearningHubAccess(studentId) {
           AND sess.status IN ('Pending', 'Scheduled')
           AND sess.session_date >= CURRENT_DATE
       ) AS has_upcoming_class
+      , COALESCE(learning_hub_blocked, false) AS learning_hub_blocked
     FROM students
     WHERE id = $1
   `, [studentId]);
   const enrollment = enrollmentResult.rows[0] || {};
-  const hasActivePaidClasses = enrollment.is_active === true && enrollment.has_upcoming_class === true;
+  const hasActivePaidClasses = !enrollment.learning_hub_blocked && enrollment.is_active === true && enrollment.has_upcoming_class === true;
 
   const subscriptionResult = await executeQuery(
     `SELECT id, status, monthly_price_usd, starts_at, expires_at
@@ -26925,7 +27001,7 @@ async function getLearningHubAccess(studentId) {
      LIMIT 1`,
     [studentId]
   );
-  const subscription = subscriptionResult.rows[0] || null;
+  const subscription = enrollment.learning_hub_blocked ? null : (subscriptionResult.rows[0] || null);
 
   const usageResult = await executeQuery(
     `SELECT
@@ -27810,7 +27886,7 @@ app.get('/api/admin/spelling-words', async (req, res) => {
 });
 
 app.post('/api/admin/learning-lab/generate-content', async (req, res) => {
-  const { type, age_group: ageGroup, available_on: availableOn } = req.body || {};
+  const { type, age_group: ageGroup, available_on: availableOn, scheduled = false } = req.body || {};
   const ageGroups = ['young', 'intermediate', 'advanced'];
   const difficulty = { young: 'beginner', intermediate: 'intermediate', advanced: 'advanced' };
   if (!['spelling', 'speaking', 'writing'].includes(type)) {
@@ -27928,8 +28004,8 @@ app.post('/api/admin/learning-lab/generate-content', async (req, res) => {
       if (type === 'spelling') {
         result = await executeQuery(
           `INSERT INTO spelling_words (word, clue, example_sentence, audio_text, letter_count, age_group, difficulty, category, active, available_on, generated_by_ai)
-           VALUES ($1::text, $2::text, $3::text, $4::text, LENGTH($1::text), $5::varchar(20), $6::varchar(20), $7::varchar(80), true, $8::date, true) RETURNING *`,
-          [value, String(item.clue).trim(), String(item.example_sentence || '').trim() || null, value, contentAgeGroup, difficulty[contentAgeGroup], String(item.category || 'general').trim().slice(0, 80), availableOn]
+          VALUES ($1::text, $2::text, $3::text, $4::text, LENGTH($1::text), $5::varchar(20), $6::varchar(20), $7::varchar(80), $9::boolean, $8::date, true) RETURNING *`,
+          [value, String(item.clue).trim(), String(item.example_sentence || '').trim() || null, value, contentAgeGroup, difficulty[contentAgeGroup], String(item.category || 'general').trim().slice(0, 80), availableOn, !!scheduled]
         );
         await executeQuery(
           `INSERT INTO learning_lab_spelling_word_history (age_group, normalized_word)
@@ -27940,15 +28016,15 @@ app.post('/api/admin/learning-lab/generate-content', async (req, res) => {
       } else if (type === 'speaking') {
         result = await executeQuery(
           `INSERT INTO speaking_topics (age_group, difficulty, category, topic_text, generated_by_ai, approved_by_admin, active, available_on)
-           VALUES ($1::varchar(20), $2::varchar(20), $3::varchar(50), $4::text, true, true, true, $5::date) RETURNING *`,
-          [contentAgeGroup, difficulty[contentAgeGroup], String(item.category || 'general').trim().slice(0, 50), value, availableOn]
+          VALUES ($1::varchar(20), $2::varchar(20), $3::varchar(50), $4::text, true, $5::boolean, $5::boolean, $6::date) RETURNING *`,
+          [contentAgeGroup, difficulty[contentAgeGroup], String(item.category || 'general').trim().slice(0, 50), value, !!scheduled, availableOn]
         );
       } else {
         const toJsonArray = value => JSON.stringify(Array.isArray(value) ? value.map(entry => String(entry).trim()).filter(Boolean) : []);
         result = await executeQuery(
           `INSERT INTO writing_prompts (age_group, difficulty, genre, prompt_text, structure_steps, phrase_bank, idioms, proverbs, vocabulary, active, approved_by_admin, available_on)
-           VALUES ($1::varchar(20), $2::varchar(20), $3::varchar(50), $4::text, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, true, true, $10::date) RETURNING *`,
-          [contentAgeGroup, difficulty[contentAgeGroup], String(item.genre || 'Creative Writing').trim().slice(0, 50), value, toJsonArray(item.structure_steps), toJsonArray(item.phrase_bank), toJsonArray(item.idioms), toJsonArray(item.proverbs), toJsonArray(item.vocabulary), availableOn]
+          VALUES ($1::varchar(20), $2::varchar(20), $3::varchar(50), $4::text, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, $10::boolean, $10::boolean, $11::date) RETURNING *`,
+          [contentAgeGroup, difficulty[contentAgeGroup], String(item.genre || 'Creative Writing').trim().slice(0, 50), value, toJsonArray(item.structure_steps), toJsonArray(item.phrase_bank), toJsonArray(item.idioms), toJsonArray(item.proverbs), toJsonArray(item.vocabulary), !!scheduled, availableOn]
         );
       }
       insertedItems.push(result.rows[0]);
@@ -27957,7 +28033,7 @@ app.post('/api/admin/learning-lab/generate-content', async (req, res) => {
     if (!insertedItems.length) {
       return res.status(502).json({ error: 'The AI response only contained repeated or incomplete content. Please try again.' });
     }
-    return res.json({ type, age_group: type === 'spelling' ? 'all' : ageGroup, generated_by_age_group: generatedByAgeGroup, available_on: availableOn, items: insertedItems });
+    return res.json({ type, age_group: type === 'spelling' ? 'all' : ageGroup, generated_by_age_group: generatedByAgeGroup, available_on: availableOn, scheduled: !!scheduled, items: insertedItems });
   } catch (err) {
     const providerMessage = err.response?.data?.error?.message || err.response?.data?.message;
     const message = String(providerMessage || err.message || 'Unknown error').slice(0, 500);
@@ -28006,6 +28082,65 @@ app.put('/api/admin/spelling-words/:id', async (req, res) => {
   }
 });
 
+// Learning Lab subscription administration used by the admin portal.
+app.get('/api/admin/learning-hub/subscriptions', requirePolicyAdmin, async (_req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT s.id AS student_id, s.name, s.parent_email,
+        sub.id AS subscription_id, sub.status,
+        (sub.status = 'active' AND (sub.expires_at IS NULL OR sub.expires_at > NOW())) AS is_active,
+        COALESCE(s.learning_hub_blocked, false) AS is_blocked, sub.starts_at, sub.expires_at
+      FROM students s
+      LEFT JOIN LATERAL (
+        SELECT id, status, starts_at, expires_at FROM learning_hub_subscriptions
+        WHERE student_id = s.id ORDER BY created_at DESC, id DESC LIMIT 1
+      ) sub ON true
+      WHERE s.is_active = true ORDER BY s.name
+    `);
+    res.json(result.rows);
+  } catch (err) {
+    console.error('Learning Lab subscriptions load failed:', err.message);
+    res.status(500).json({ error: 'Could not load Learning Lab subscriptions.' });
+  }
+});
+
+app.post('/api/admin/learning-hub/subscriptions', requirePolicyAdmin, async (req, res) => {
+  try {
+    const studentId = Number(req.body?.student_id);
+    const months = Math.max(1, Math.min(12, Number(req.body?.months) || 1));
+    if (!Number.isInteger(studentId)) return res.status(400).json({ error: 'Choose a valid student.' });
+    const result = await pool.query(`
+      INSERT INTO learning_hub_subscriptions (student_id, status, starts_at, expires_at)
+      SELECT id, 'active', NOW(), NOW() + ($2::text || ' months')::interval
+      FROM students WHERE id = $1 AND is_active = true
+      RETURNING id, expires_at
+    `, [studentId, months]);
+    if (!result.rows[0]) return res.status(404).json({ error: 'Active student not found.' });
+    res.json({ success: true, message: 'Learning Lab subscription activated.', subscription: result.rows[0] });
+  } catch (err) {
+    console.error('Learning Lab subscription activation failed:', err.message);
+    res.status(500).json({ error: 'Could not activate Learning Lab subscription.' });
+  }
+});
+
+app.post('/api/admin/learning-hub/subscriptions/:id/pause', requirePolicyAdmin, async (req, res) => {
+  try {
+    const result = await pool.query(`UPDATE learning_hub_subscriptions SET status='cancelled', updated_at=NOW() WHERE id=$1 RETURNING id`, [req.params.id]);
+    if (!result.rows[0]) return res.status(404).json({ error: 'Subscription not found.' });
+    res.json({ success: true, message: 'Subscription paused.' });
+  } catch (err) { res.status(500).json({ error: 'Could not pause subscription.' }); }
+});
+
+for (const [action, blocked] of [['block', true], ['unblock', false]]) {
+  app.post(`/api/admin/learning-hub/subscriptions/:studentId/${action}`, requirePolicyAdmin, async (req, res) => {
+    try {
+      const result = await pool.query('UPDATE students SET learning_hub_blocked=$1 WHERE id=$2 RETURNING id', [blocked, req.params.studentId]);
+      if (!result.rows[0]) return res.status(404).json({ error: 'Student not found.' });
+      res.json({ success: true, message: blocked ? 'Learning Lab access blocked.' : 'Learning Lab access restored.' });
+    } catch (err) { res.status(500).json({ error: 'Could not update Learning Lab access.' }); }
+  });
+}
+
 /**
  * GET /api/admin/speaking-topics
  * List all speaking topics with approval status
@@ -28043,6 +28178,25 @@ app.post('/api/admin/speaking-topics', async (req, res) => {
     console.error('Error creating topic:', err.message);
     res.status(500).json({ error: err.message });
   }
+});
+
+app.get('/api/admin/writing-prompts', async (_req, res) => {
+  try {
+    const result = await executeQuery('SELECT * FROM writing_prompts ORDER BY created_at DESC, id DESC');
+    res.json(result.rows);
+  } catch (err) { res.status(500).json({ error: 'Could not load writing prompts.' }); }
+});
+
+app.put('/api/admin/writing-prompts/:id', async (req, res) => {
+  try {
+    const { approved_by_admin, active } = req.body || {};
+    const result = await executeQuery(`UPDATE writing_prompts
+      SET approved_by_admin=COALESCE($1, approved_by_admin), active=COALESCE($2, active)
+      WHERE id=$3 RETURNING *`,
+      [typeof approved_by_admin === 'boolean' ? approved_by_admin : null, typeof active === 'boolean' ? active : null, req.params.id]);
+    if (!result.rows[0]) return res.status(404).json({ error: 'Writing prompt not found.' });
+    res.json(result.rows[0]);
+  } catch (err) { res.status(500).json({ error: 'Could not update writing prompt.' }); }
 });
 
 /**
