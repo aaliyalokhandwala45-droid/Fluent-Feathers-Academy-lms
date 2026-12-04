@@ -7446,7 +7446,8 @@ function getRenewalReminderEmail(data) {
 
       <div style="background: linear-gradient(135deg, #fff5f5 0%, #fed7d7 100%); padding: 25px; border-radius: 12px; border-left: 4px solid #e53e3e; margin: 25px 0;">
         <p style="margin: 0; font-size: 18px; color: #c53030; font-weight: bold; text-align: center;">
-          ⚠️ Only ${remainingSessions} session${remainingSessions > 1 ? 's' : ''} remaining for ${studentName}!
+          ⚠️ ${remainingSessions} paid class${remainingSessions === 1 ? '' : 'es'} remaining for ${studentName}
+          ${makeupCredits > 0 ? `with ${makeupCredits} makeup credit${makeupCredits === 1 ? '' : 's'} available!` : 'and no makeup credits available.'}
         </p>
       </div>
 
@@ -9104,8 +9105,11 @@ cron.schedule('0 9 * * *', async () => {
           currency: student.currency,
           makeupCredits: makeupCredits
         });
-        const sessionWord = current === 1 ? 'Session' : 'Sessions';
-        const subject = `Renewal Reminder - Only ${current} ${sessionWord} Left for ${student.name}`;
+        const classWord = current === 1 ? 'Class' : 'Classes';
+        const makeupCreditSummary = makeupCredits > 0
+          ? `${makeupCredits} Makeup Credit${makeupCredits === 1 ? '' : 's'} Available`
+          : 'No Makeup Credits Available';
+        const subject = `Renewal Reminder - ${current} ${classWord} Left; ${makeupCreditSummary} for ${student.name}`;
 
         await sendEmail(
           student.parent_email,
