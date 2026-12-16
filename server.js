@@ -3134,7 +3134,7 @@ async function runMigrations() {
 
     // Migration 29: Enable Row Level Security on all tables (fixes Supabase security warning)
     try {
-      const tables = ['groups', 'group_timings', 'students', 'sessions', 'session_attendance', 'materials', 'events', 'event_registrations', 'email_log', 'announcements', 'parent_credentials', 'class_feedback', 'student_badges', 'monthly_assessments', 'student_certificates', 'payment_history', 'payment_renewals', 'makeup_classes', 'demo_leads', 'weekly_challenges', 'student_challenges', 'session_materials', 'admin_settings', 'expenses', 'resource_library', 'class_points'];
+      const tables = ['groups', 'group_timings', 'students', 'sessions', 'session_attendance', 'materials', 'events', 'event_registrations', 'email_log', 'announcements', 'parent_credentials', 'class_feedback', 'student_badges', 'monthly_assessments', 'student_certificates', 'payment_history', 'payment_renewals', 'makeup_classes', 'demo_leads', 'weekly_challenges', 'student_challenges', 'session_materials', 'admin_settings', 'expenses', 'resource_library', 'class_points', 'championship_awards'];
       for (const table of tables) {
         try {
           await client.query(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`);
@@ -4261,6 +4261,28 @@ async function runMigrations() {
       }
     } catch (err) {
       console.log('ℹ️ Migration 64 note:', err.message);
+    }
+
+    // Migration 65: Championship awards and podium bonus points
+    try {
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS championship_awards (
+          id SERIAL PRIMARY KEY,
+          championship_year INTEGER NOT NULL,
+          rank INTEGER NOT NULL CHECK (rank BETWEEN 1 AND 3),
+          student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+          points INTEGER NOT NULL,
+          award_date DATE NOT NULL DEFAULT CURRENT_DATE,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE (championship_year, rank),
+          UNIQUE (championship_year, student_id)
+        )
+      `);
+      await client.query(`CREATE INDEX IF NOT EXISTS idx_championship_awards_year ON championship_awards(championship_year)`);
+      await client.query(`CREATE INDEX IF NOT EXISTS idx_championship_awards_student ON championship_awards(student_id)`);
+      console.log('✅ Migration 65: Championship podium award points enabled');
+    } catch (err) {
+      console.log('ℹ️ Migration 65 note:', err.message);
     }
 
     console.log('✅ All database migrations completed successfully!');
@@ -20008,7 +20030,7 @@ function getAwardCertificateTitle(periodType) {
   return 'Student of the Year';
 }
 
-function getPodiumEmail(studentName, rank, periodLabel, totalScore, breakdown) {
+function getPodiumEmail(studentName, rank, periodLabel, totalScore, breakdown, certificateUrl = '') {
   const rankLabel = rank === 1 ? '1st' : rank === 2 ? '2nd' : '3rd';
   const medal = rank === 1 ? '🥇' : rank === 2 ? '🥈' : '🥉';
   return `<!DOCTYPE html>
@@ -20029,6 +20051,7 @@ function getPodiumEmail(studentName, rank, periodLabel, totalScore, breakdown) {
         <p style="margin:0;color:#4a5568;">Badges: <strong>${breakdown.badges} pts</strong></p>
         <p style="margin:10px 0 0;font-size:18px;color:#553c9a;font-weight:700;">Total: ${totalScore} points</p>
       </div>
+      ${certificateUrl ? `<div style="margin-top:20px;"><a href="${certificateUrl}" target="_blank" style="display:inline-block;background:linear-gradient(135deg,#38b2ac 0%,#319795 100%);color:white;text-decoration:none;padding:14px 28px;border-radius:30px;font-size:15px;font-weight:700;">📥 Download Digital Certificate</a></div>` : ''}
       <p style="font-size:14px;color:#718096;line-height:1.6;">Thank you for supporting your child’s learning journey!</p>
     </div>
   </div>
@@ -20037,6 +20060,7 @@ function getPodiumEmail(studentName, rank, periodLabel, totalScore, breakdown) {
 }
 
 async function calculateStudentScores(startDate, endDate) {
+  const championshipYear = parseInt(String(startDate).slice(0, 4), 10);
   const result = await pool.query(`
     WITH homework_pts AS (
       SELECT student_id, SUM(points) as pts
@@ -20074,6 +20098,12 @@ async function calculateStudentScores(startDate, endDate) {
       WHERE badge_type NOT LIKE '%quiz%'
         AND earned_date >= $1::date AND earned_date < ($2::date + INTERVAL '1 day')
       GROUP BY student_id
+    ),
+    championship_pts AS (
+      SELECT student_id, SUM(points) AS pts
+      FROM championship_awards
+      WHERE championship_year = $3::int
+      GROUP BY student_id
     )
     SELECT
       s.id as student_id,
@@ -20084,18 +20114,114 @@ async function calculateStudentScores(startDate, endDate) {
       COALESCE(cp.pts, 0) as consistency_score,
       COALESCE(c.pts, 0) as challenge_score,
       COALESCE(b.pts, 0) as badge_score,
-      COALESCE(h.pts, 0) + COALESCE(cp.pts, 0) + COALESCE(c.pts, 0) + COALESCE(b.pts, 0) as total_score
+      COALESCE(ch.pts, 0) as championship_score,
+      COALESCE(h.pts, 0) + COALESCE(cp.pts, 0) + COALESCE(c.pts, 0) + COALESCE(b.pts, 0) + COALESCE(ch.pts, 0) as total_score
     FROM students s
     LEFT JOIN homework_pts h ON s.id = h.student_id
     LEFT JOIN consistency_pts cp ON s.id = cp.student_id
     LEFT JOIN challenge_pts c ON s.id = c.student_id
     LEFT JOIN badge_pts b ON s.id = b.student_id
+    LEFT JOIN championship_pts ch ON s.id = ch.student_id
     WHERE s.is_active = true
-      AND (COALESCE(h.pts, 0) > 0 OR COALESCE(c.pts, 0) > 0)
-    ORDER BY total_score DESC, homework_score DESC, consistency_score DESC, challenge_score DESC, badge_score DESC, s.name ASC
-  `, [startDate, endDate]);
+      AND (COALESCE(h.pts, 0) > 0 OR COALESCE(c.pts, 0) > 0 OR COALESCE(ch.pts, 0) > 0)
+    ORDER BY total_score DESC, homework_score DESC, consistency_score DESC, challenge_score DESC, badge_score DESC, championship_score DESC, s.name ASC
+  `, [startDate, endDate, championshipYear]);
   return result.rows;
 }
+
+// Championship podium bonuses and declaration
+app.get('/api/admin/championship-awards', async (req, res) => {
+  if (!ADMIN_PASSWORD || req.headers['x-admin-password'] !== ADMIN_PASSWORD) {
+    return res.status(401).json({ error: 'Admin authentication required' });
+  }
+  try {
+    const year = parseInt(req.query.year, 10);
+    const params = Number.isInteger(year) ? [year] : [];
+    const where = Number.isInteger(year) ? 'WHERE ca.championship_year = $1' : '';
+    const result = await pool.query(`
+      SELECT ca.championship_year, ca.rank, ca.points, ca.award_date,
+             s.id AS student_id, s.name
+      FROM championship_awards ca
+      JOIN students s ON s.id = ca.student_id
+      ${where}
+      ORDER BY ca.championship_year DESC, ca.rank ASC
+    `, params);
+    res.json({ awards: result.rows });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/championship-awards', async (req, res) => {
+  if (!ADMIN_PASSWORD || req.headers['x-admin-password'] !== ADMIN_PASSWORD) {
+    return res.status(401).json({ error: 'Admin authentication required' });
+  }
+
+  const championshipYear = parseInt(req.body.championship_year, 10);
+  const placements = Array.isArray(req.body.placements) ? req.body.placements : [];
+  if (!Number.isInteger(championshipYear) || championshipYear < 2020 || championshipYear > 2100) {
+    return res.status(400).json({ error: 'A valid championship year is required' });
+  }
+  if (placements.length !== 3) {
+    return res.status(400).json({ error: 'Add exactly 1st, 2nd and 3rd place students' });
+  }
+
+  const pointByRank = { 1: 500, 2: 300, 3: 200 };
+  const ranks = placements.map(p => parseInt(p.rank, 10));
+  const studentIds = placements.map(p => parseInt(p.student_id, 10));
+  if (ranks.sort().join(',') !== '1,2,3' || studentIds.some(id => !Number.isInteger(id))) {
+    return res.status(400).json({ error: 'Placements must contain unique ranks 1, 2 and 3' });
+  }
+  if (new Set(studentIds).size !== 3) {
+    return res.status(400).json({ error: 'A student cannot receive more than one championship rank' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('DELETE FROM championship_awards WHERE championship_year = $1', [championshipYear]);
+    for (const placement of placements) {
+      const rank = parseInt(placement.rank, 10);
+      const studentId = parseInt(placement.student_id, 10);
+      await client.query(`
+        INSERT INTO championship_awards
+          (championship_year, rank, student_id, points, award_date)
+        VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (championship_year, rank)
+        DO UPDATE SET student_id = EXCLUDED.student_id,
+                      points = EXCLUDED.points,
+                      award_date = EXCLUDED.award_date
+      `, [
+        championshipYear,
+        rank,
+        studentId,
+        pointByRank[rank],
+        `${championshipYear}-12-31`
+      ]);
+    }
+    await client.query('COMMIT');
+
+    const saved = await pool.query(`
+      SELECT ca.rank, ca.points, s.id AS student_id, s.name
+      FROM championship_awards ca
+      JOIN students s ON s.id = ca.student_id
+      WHERE ca.championship_year = $1
+      ORDER BY ca.rank ASC
+    `, [championshipYear]);
+
+    res.json({
+      success: true,
+      championship_year: championshipYear,
+      declared_on: `${championshipYear + 1}-01-01`,
+      awards: saved.rows
+    });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+});
 
 async function awardWeeklyHomeworkConsistency(startDate, endDate) {
   const eligible = await pool.query(`
@@ -20190,7 +20316,7 @@ function getStudentAwardEmail(studentName, awardTitle, periodLabel, totalScore, 
 </html>`;
 }
 
-async function awardStudentOfPeriod(periodType) {
+async function awardStudentOfPeriod(periodType, force = false, awardYear = null) {
   try {
     const now = new Date();
     let startDate, endDate, dateKey, periodLabel, awardTitle;
@@ -20217,7 +20343,7 @@ async function awardStudentOfPeriod(periodType) {
       periodLabel = `${monthNames[prevMonth.getMonth()]} ${prevMonth.getFullYear()}`;
       awardTitle = '🏅 Student of the Month';
     } else {
-      const prevYear = now.getFullYear() - 1;
+      const prevYear = Number.isInteger(awardYear) ? awardYear : (now.getFullYear() - 1);
       startDate = `${prevYear}-01-01`;
       endDate = `${prevYear}-12-31`;
       dateKey = `${prevYear}`;
@@ -20231,7 +20357,7 @@ async function awardStudentOfPeriod(periodType) {
 
     const badgeType = `student_of_${periodType}_${dateKey}`;
     const existing = await pool.query('SELECT id FROM student_badges WHERE badge_type = $1', [badgeType]);
-    if (existing.rows.length > 0) {
+    if (existing.rows.length > 0 && !force) {
       console.log(`⏭️ ${awardTitle} for ${periodLabel} already awarded, skipping.`);
       return;
     }
@@ -20245,6 +20371,10 @@ async function awardStudentOfPeriod(periodType) {
     const winner = scores[0];
     const topThree = scores.slice(0, 3);
     const description = `Top scorer for ${periodLabel} with ${winner.total_score} points!`;
+
+    if (force) {
+      await pool.query('DELETE FROM student_badges WHERE badge_type = $1', [badgeType]);
+    }
 
     await pool.query(
       'INSERT INTO student_badges (student_id, badge_type, badge_name, badge_description) VALUES ($1, $2, $3, $4)',
@@ -20292,6 +20422,31 @@ async function awardStudentOfPeriod(periodType) {
       const podiumStudent = topThree[index];
       if (!podiumStudent?.parent_email) continue;
       const rank = index + 1;
+      let podiumCertificateUrl = '';
+      if (periodType === 'year') {
+        try {
+          const certInsert = await pool.query(`
+            INSERT INTO monthly_assessments
+              (assessment_type, student_id, skills, certificate_title, performance_summary, areas_of_improvement, teacher_comments)
+            VALUES
+              ('demo', $1, $2, $3, $4, $5, $6)
+            RETURNING id
+          `, [
+            podiumStudent.student_id,
+            JSON.stringify(['Homework Consistency', 'Challenge Participation', 'Badge Achievement']),
+            `${rank === 2 ? '2nd' : '3rd'} Place - Student of the Year ${periodLabel}`,
+            `${rank === 2 ? '2nd' : '3rd'} place on the Student of the Year podium for ${periodLabel} with ${podiumStudent.total_score} points.`,
+            'Keep participating consistently and continue building learning confidence.',
+            'Outstanding effort and achievement in the 2026 student championship.'
+          ]);
+          if (certInsert.rows[0]?.id) {
+            const appUrl = process.env.BASE_URL || process.env.APP_URL || 'https://fluent-feathers-academy-lms.onrender.com';
+            podiumCertificateUrl = `${appUrl}/demo-certificate.html?id=${certInsert.rows[0].id}`;
+          }
+        } catch (certErr) {
+          console.error(`Podium certificate generation error (${periodType}, rank ${rank}):`, certErr.message);
+        }
+      }
       const podiumEmail = getPodiumEmail(
         podiumStudent.name,
         rank,
@@ -20301,7 +20456,8 @@ async function awardStudentOfPeriod(periodType) {
           homework: podiumStudent.homework_score,
           challenges: podiumStudent.challenge_score,
           badges: podiumStudent.badge_score
-        }
+        },
+        podiumCertificateUrl
       );
       await sendEmail(
         podiumStudent.parent_email,
@@ -20322,7 +20478,8 @@ app.get('/api/leaderboard', async (req, res) => {
   try {
     const { start, end } = req.query;
     const useDateFilter = !!(start && end);
-    const params = useDateFilter ? [start, end] : [];
+    const championshipYear = useDateFilter ? parseInt(String(start).slice(0, 4), 10) : null;
+    const params = useDateFilter ? [start, end, championshipYear] : [null];
     const hwFilter    = useDateFilter ? `AND uploaded_at >= $1::date AND uploaded_at < ($2::date + INTERVAL '1 day')` : '';
     const chFilter    = useDateFilter ? `AND completed_at >= $1::date AND completed_at < ($2::date + INTERVAL '1 day')` : '';
     const bdgFilter   = useDateFilter ? `AND earned_date  >= $1::date AND earned_date  < ($2::date + INTERVAL '1 day')` : '';
@@ -20370,6 +20527,12 @@ app.get('/api/leaderboard', async (req, res) => {
         FROM student_badges
         WHERE badge_type NOT LIKE '%quiz%' ${bdgFilter}
         GROUP BY student_id
+      ),
+      championship_pts AS (
+        SELECT student_id, SUM(points) AS pts
+        FROM championship_awards
+        WHERE $3::int IS NULL OR championship_year = $3::int
+        GROUP BY student_id
       )
       SELECT
         s.id,
@@ -20379,7 +20542,8 @@ app.get('/api/leaderboard', async (req, res) => {
         COALESCE(cp.pts, 0) as consistency_points,
         COALESCE(c.pts, 0) as challenge_points,
         COALESCE(b.pts, 0) as badge_points,
-        COALESCE(h.pts, 0) + COALESCE(cp.pts, 0) + COALESCE(c.pts, 0) + COALESCE(b.pts, 0) as total_score,
+        COALESCE(ch.pts, 0) as championship_points,
+        COALESCE(h.pts, 0) + COALESCE(cp.pts, 0) + COALESCE(c.pts, 0) + COALESCE(b.pts, 0) + COALESCE(ch.pts, 0) as total_score,
         COALESCE(bc.badge_count, 0) as total_badges,
         (SELECT badge_name FROM student_badges WHERE student_id = s.id AND badge_type NOT LIKE '%quiz%' ${bdgLatestFilter} ORDER BY earned_date DESC LIMIT 1) as latest_badge
       FROM students s
@@ -20388,9 +20552,10 @@ app.get('/api/leaderboard', async (req, res) => {
       LEFT JOIN challenge_pts c ON s.id = c.student_id
       LEFT JOIN badge_pts b ON s.id = b.student_id
       LEFT JOIN badge_counts bc ON s.id = bc.student_id
+      LEFT JOIN championship_pts ch ON s.id = ch.student_id
       WHERE s.is_active = true
-        AND (COALESCE(h.pts, 0) > 0 OR COALESCE(c.pts, 0) > 0 OR COALESCE(b.pts, 0) > 0)
-      ORDER BY total_score DESC, homework_points DESC, consistency_points DESC, challenge_points DESC, badge_points DESC, s.name ASC
+        AND (COALESCE(h.pts, 0) > 0 OR COALESCE(c.pts, 0) > 0 OR COALESCE(b.pts, 0) > 0 OR COALESCE(ch.pts, 0) > 0)
+      ORDER BY total_score DESC, homework_points DESC, consistency_points DESC, challenge_points DESC, badge_points DESC, championship_points DESC, s.name ASC
     `, params);
     res.json({ leaderboard: result.rows });
   } catch (err) {
@@ -20436,6 +20601,11 @@ app.get('/api/students/:id/score-history', async (req, res) => {
           WHERE sb.student_id = $1
             AND sb.badge_type NOT LIKE '%quiz%'
         ),
+        championship_scores AS (
+          SELECT COALESCE(SUM(points), 0) AS points
+          FROM championship_awards
+          WHERE student_id = $1
+        ),
         class_points_total AS (
           SELECT COALESCE(SUM(cp.points), 0) AS points
           FROM class_points cp
@@ -20452,6 +20622,7 @@ app.get('/api/students/:id/score-history', async (req, res) => {
           COALESCE((SELECT points FROM consistency_scores), 0) AS consistency_points,
           COALESCE((SELECT points FROM challenge_scores), 0) AS challenge_points,
           COALESCE((SELECT points FROM badge_scores), 0) AS badge_points,
+          COALESCE((SELECT points FROM championship_scores), 0) AS championship_points,
           COALESCE((SELECT points FROM class_points_total), 0) AS class_points,
           COALESCE((SELECT count FROM pending_challenges), 0) AS pending_challenges
       `, [studentId]),
@@ -20568,15 +20739,17 @@ app.get('/api/students/:id/score-history', async (req, res) => {
     const consistencyPoints = parseInt(totalsRow.consistency_points) || 0;
     const challengePoints = parseInt(totalsRow.challenge_points) || 0;
     const badgePoints = parseInt(totalsRow.badge_points) || 0;
+    const championshipPoints = parseInt(totalsRow.championship_points) || 0;
     const classPoints = parseInt(totalsRow.class_points) || 0;
 
     res.json({
       totals: {
-        leaderboard_total: homeworkPoints + consistencyPoints + challengePoints + badgePoints,
+        leaderboard_total: homeworkPoints + consistencyPoints + challengePoints + badgePoints + championshipPoints,
         homework_points: homeworkPoints,
         consistency_points: consistencyPoints,
         challenge_points: challengePoints,
         badge_points: badgePoints,
+        championship_points: championshipPoints,
         class_points: classPoints,
         pending_challenges: parseInt(totalsRow.pending_challenges) || 0
       },

@@ -1590,6 +1590,36 @@
           </div>
         </div>
 
+        <!-- Championship Podium Awards -->
+        <div style="background: linear-gradient(135deg, #fff7ed 0%, #fffbeb 100%); border: 1.5px solid #f59e0b; border-radius: 14px; padding: 22px 24px; margin-bottom: 28px;">
+          <h3 style="margin: 0 0 6px; color: #92400e; font-size: 1rem;">🏆 Student of the Year Championship Awards</h3>
+          <p style="margin: 0 0 16px; color: #4a5568; font-size: 0.85rem;">
+            Use this after the championship on December 31. The portal will add the bonus points immediately, then declare Student of the Year and email all three winners on January 1.
+          </p>
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px;">
+            <div>
+              <label style="font-size: 12px; font-weight: 600; color: #4a5568; display: block; margin-bottom: 5px;">Championship Year</label>
+              <input id="championshipYear" type="number" min="2020" max="2100" value="2026" style="width: 100%; padding: 9px 12px; border: 1.5px solid #f59e0b; border-radius: 8px;">
+            </div>
+            <div>
+              <label style="font-size: 12px; font-weight: 600; color: #4a5568; display: block; margin-bottom: 5px;">🥇 1st Place — 500 points</label>
+              <select id="championshipFirst" style="width: 100%; padding: 9px 12px; border: 1.5px solid #f59e0b; border-radius: 8px;"><option value="">Select student...</option></select>
+            </div>
+            <div>
+              <label style="font-size: 12px; font-weight: 600; color: #4a5568; display: block; margin-bottom: 5px;">🥈 2nd Place — 300 points</label>
+              <select id="championshipSecond" style="width: 100%; padding: 9px 12px; border: 1.5px solid #f59e0b; border-radius: 8px;"><option value="">Select student...</option></select>
+            </div>
+            <div>
+              <label style="font-size: 12px; font-weight: 600; color: #4a5568; display: block; margin-bottom: 5px;">🥉 3rd Place — 200 points</label>
+              <select id="championshipThird" style="width: 100%; padding: 9px 12px; border: 1.5px solid #f59e0b; border-radius: 8px;"><option value="">Select student...</option></select>
+            </div>
+          </div>
+          <div style="display:flex; gap:10px; align-items:center; margin-top:14px; flex-wrap:wrap;">
+            <button onclick="saveChampionshipAwards()" style="background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%); color: white; border: none; padding: 10px 22px; border-radius: 8px; font-size: 14px; font-weight: 700; cursor: pointer;">🏆 Add Championship Bonus Points</button>
+            <span id="championshipAwardStatus" style="font-size:13px;color:#4a5568;"></span>
+          </div>
+        </div>
+
         <!-- Award Showcase -->
         <!-- removed - merged into Upcoming Awards cards above -->
 
@@ -12756,6 +12786,66 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
       return `${y}-${m}-${day}`;
     }
 
+    function loadChampionshipAwardControls() {
+      const ids = ['championshipFirst', 'championshipSecond', 'championshipThird'];
+      const options = ['<option value="">Select student...</option>'].concat(
+        (allStudents || [])
+          .filter(s => s.is_active !== false)
+          .sort((a, b) => String(a.name).localeCompare(String(b.name)))
+          .map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`)
+      ).join('');
+      ids.forEach(id => {
+        const select = document.getElementById(id);
+        if (select) select.innerHTML = options;
+      });
+    }
+
+    async function saveChampionshipAwards() {
+      const year = parseInt(document.getElementById('championshipYear').value, 10);
+      const first = parseInt(document.getElementById('championshipFirst').value, 10);
+      const second = parseInt(document.getElementById('championshipSecond').value, 10);
+      const third = parseInt(document.getElementById('championshipThird').value, 10);
+      const status = document.getElementById('championshipAwardStatus');
+      if (!year || !first || !second || !third) {
+        status.textContent = '❌ Select 1st, 2nd and 3rd place students.';
+        status.style.color = '#c53030';
+        return;
+      }
+      if (new Set([first, second, third]).size !== 3) {
+        status.textContent = '❌ The 1st, 2nd and 3rd place students must be different.';
+        status.style.color = '#c53030';
+        return;
+      }
+      if (!confirm(`Add championship bonus points for ${year}? The Student of the Year award and emails will be sent automatically on January 1, ${year + 1}.`)) return;
+
+      const pass = getLearningLabAdminPassword(true);
+      if (!pass) return;
+      status.textContent = 'Saving championship awards...';
+      status.style.color = '#4a5568';
+      try {
+        const res = await fetch('/api/admin/championship-awards', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-admin-password': pass },
+          body: JSON.stringify({
+            championship_year: year,
+            placements: [
+              { rank: 1, student_id: first },
+              { rank: 2, student_id: second },
+              { rank: 3, student_id: third }
+            ]
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to save championship awards');
+        status.textContent = `✅ Bonus points saved for ${year}. The Student of the Year award and all three emails are scheduled for January 1, ${year + 1}.`;
+        status.style.color = '#276749';
+        loadLeaderboard(true);
+      } catch (err) {
+        status.textContent = `❌ ${err.message}`;
+        status.style.color = '#c53030';
+      }
+    }
+
     async function loadUpcomingAwards() {
       const weekOpts  = genCurrentAndPastWeeks(17);
       const monthOpts = genCurrentAndPastMonths(25);
@@ -12913,6 +13003,7 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
     async function loadLeaderboard(skipUpcoming) {
       // Load upcoming award cards (with dropdowns)
       if (!skipUpcoming) loadUpcomingAwards();
+      loadChampionshipAwardControls();
       const { start, end, label } = getLeaderboardDateRange(_lbCurrentPeriod);
       const lbUrl = (start && end) ? `/api/leaderboard?start=${start}&end=${end}` : '/api/leaderboard';
       const periodLabelEl = document.getElementById('lbPeriodLabel');
