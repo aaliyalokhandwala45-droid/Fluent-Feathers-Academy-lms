@@ -1177,12 +1177,11 @@
             <label style="display:flex;align-items:center;gap:8px;color:#4a5568;font-size:0.85rem;font-weight:600;">
               Period
               <select id="hallLeaderboardPeriod" onchange="loadHallLeaderboard(this.value)" style="border:1px solid #d6bcfa;border-radius:8px;padding:8px 10px;background:white;color:#4a5568;">
-                <option value="all">All Time</option>
                 <option value="thisweek">This Week</option>
                 <option value="lastweek">Last Week</option>
                 <option value="thismonth">This Month</option>
                 <option value="lastmonth">Last Month</option>
-                <option value="thisyear">This Year</option>
+                <option value="thisyear" selected>This Year</option>
               </select>
             </label>
           </div>
@@ -4827,10 +4826,10 @@ setTimeout(() => {
       } catch(e) {
         console.error('Error loading hall of fame:', e);
       }
-      loadHallLeaderboard(document.getElementById('hallLeaderboardPeriod')?.value || 'all');
+      loadHallLeaderboard(document.getElementById('hallLeaderboardPeriod')?.value || 'thisyear');
     }
 
-    async function loadHallLeaderboard(period = 'all') {
+    async function loadHallLeaderboard(period = 'thisyear') {
       const container = document.getElementById('hallLeaderboardContent');
       if (!container) return;
       container.innerHTML = '<p style="text-align:center;color:#718096;">Loading leaderboard...</p>';
@@ -5060,7 +5059,6 @@ setTimeout(() => {
           </div>
           <!-- Period pills -->
           <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:16px;">
-            <button ${pillStyle} onclick="_plbLoad('all',this)" id="plb_all">All Time</button>
             <button ${pillStyle} onclick="_plbLoad('thisweek',this)">This Week</button>
             <button ${pillStyle} onclick="_plbLoad('lastweek',this)">Last Week</button>
             <button ${pillStyle} onclick="_plbLoad('thismonth',this)">This Month</button>
@@ -5074,9 +5072,9 @@ setTimeout(() => {
       modal.addEventListener('click', e => { if (e.target === modal) modal.remove(); });
       document.body.appendChild(modal);
 
-      // Load default (all time) and highlight its pill
-      const allBtn = modal.querySelector('#plb_all');
-      await _plbLoad('all', allBtn);
+      // Load the default period and highlight its pill
+      const defaultBtn = modal.querySelector('[onclick="_plbLoad(\'thisyear\',this)"]');
+      await _plbLoad('thisyear', defaultBtn);
     }
 
     // Load weekly challenges for student
