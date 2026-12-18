@@ -8845,6 +8845,14 @@ async function expireUnusedPaidSessions({ throwOnError = false } = {}) {
       FROM students s
       JOIN latest_payment p ON p.student_id = s.id
       WHERE p.payment_date <= CURRENT_DATE - INTERVAL '3 months'
+        AND NOT EXISTS (
+          SELECT 1
+          FROM student_activity_logs restored
+          WHERE restored.student_id = s.id
+            AND restored.action_type = 'session_restored'
+            AND restored.metadata->>'source' = 'three_month_expiry'
+            AND restored.created_at::date >= p.payment_date
+        )
         AND (
           COALESCE(s.remaining_sessions, 0) > 0
           OR s.session_balance_override IS DISTINCT FROM TRUE
@@ -18894,6 +18902,72 @@ app.post('/api/admin/force-fix-sessions', async (req, res) => {
   } catch (err) {
     console.error('Admin force-fix error:', err);
     res.status(500).json({ error: err.message });
+  }
+});
+
+// Restore paid sessions that were zeroed by the three-month expiry rule.
+app.post('/api/admin/students/:id/restore-expired-sessions', requirePolicyAdmin, async (req, res) => {
+  const studentId = Number(req.params.id);
+  const sessionsToRestore = Number(req.body?.sessions);
+  if (!Number.isInteger(studentId) || studentId <= 0) return res.status(400).json({ error: 'Invalid student id' });
+  if (!Number.isInteger(sessionsToRestore) || sessionsToRestore <= 0) return res.status(400).json({ error: 'Enter a positive whole number of sessions to restore' });
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const studentResult = await client.query(
+      'SELECT id, name, total_sessions, completed_sessions, remaining_sessions FROM students WHERE id = $1 FOR UPDATE',
+      [studentId]
+    );
+    const student = studentResult.rows[0];
+    if (!student) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Student not found' });
+    }
+    const expiryLogs = await client.query(
+      "SELECT id FROM student_activity_logs WHERE student_id = $1 AND action_type = 'session_expired' FOR UPDATE",
+      [studentId]
+    );
+    if (!expiryLogs.rowCount) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'No exhausted paid-session record exists for this student' });
+    }
+    const total = Math.max(parseInt(student.total_sessions, 10) || 0, 0);
+    const remaining = Math.max(parseInt(student.remaining_sessions, 10) || 0, 0);
+    if (sessionsToRestore > Math.max(total - remaining, 0)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: `You can restore at most ${Math.max(total - remaining, 0)} session(s) for this student` });
+    }
+
+    const newRemaining = remaining + sessionsToRestore;
+    const completed = Math.max(parseInt(student.completed_sessions, 10) || 0, 0);
+    const newCompleted = Math.max(completed - sessionsToRestore, 0);
+    await client.query(`
+      UPDATE students
+      SET remaining_sessions = $1,
+          completed_sessions = $2,
+          session_balance_override = true,
+          renewal_reminder_sent = false,
+          last_reminder_remaining = NULL
+      WHERE id = $3
+    `, [newRemaining, newCompleted, studentId]);
+
+    // Remove the expired marker from the activity feed and retain a compensating audit entry.
+    await client.query("DELETE FROM student_activity_logs WHERE student_id = $1 AND action_type = 'session_expired'", [studentId]);
+    await client.query(`
+      INSERT INTO student_activity_logs (student_id, action_type, title, details, metadata)
+      VALUES ($1, 'session_restored', 'Expired sessions restored', $2, $3::jsonb)
+    `, [studentId, `${sessionsToRestore} paid session${sessionsToRestore === 1 ? '' : 's'} restored by an admin after expiry.`, JSON.stringify({ restored_sessions: sessionsToRestore, source: 'three_month_expiry' })]);
+    await client.query('COMMIT');
+    clearStudentSessionsCache(studentId);
+    const balance = await getStudentSessionBalance(studentId);
+    return res.json({ success: true, student_name: student.name, restored_sessions: sessionsToRestore, ...balance });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('Expired session restoration failed:', err.message);
+    return res.status(500).json({ error: 'Could not restore expired sessions' });
+  } finally {
+    client.release();
   }
 });
 

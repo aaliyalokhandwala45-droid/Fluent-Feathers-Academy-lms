@@ -9083,6 +9083,7 @@ if (dueEl) {
         <div style="background: #f7fafc; padding: 20px; border-radius: 8px; margin-bottom: 20px;">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px;">
             <h3 style="color: #B05D9E; margin: 0;">Session Statistics</h3>
+            <button onclick="restoreExpiredSessions(${student.id})" class="btn btn-sm" style="background:#805ad5;color:white;margin-right:8px;">Restore Expired Sessions</button>
             <button onclick="openEditSessionsModal(${student.id}, '${student.name}', ${student.total_sessions}, ${student.completed_sessions}, ${student.remaining_sessions})" class="btn btn-sm" style="background: #e53e3e; color: white;">✏️ Fix Sessions</button>
           </div>
           <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 15px;">
@@ -9134,6 +9135,35 @@ if (dueEl) {
       loadParentExpectations(id);
       loadStudentMakeupCredits(id);
       document.getElementById('studentModal').classList.add('active');
+    }
+
+    async function restoreExpiredSessions(studentId) {
+      const studentName = allStudents.find(item => Number(item.id) === Number(studentId))?.name || 'this student';
+      const raw = prompt(`How many expired paid sessions should be restored for ${studentName}?`);
+      if (raw === null) return;
+      const sessions = Number(raw);
+      if (!Number.isInteger(sessions) || sessions <= 0) return alert('Enter a positive whole number of sessions.');
+      if (!confirm(`Restore ${sessions} expired session${sessions === 1 ? '' : 's'} for ${studentName} and remove the exhausted entry from their activity log?`)) return;
+      const pass = getLearningLabAdminPassword(true);
+      if (!pass) return;
+      try {
+        const response = await fetch(`/api/admin/students/${studentId}/restore-expired-sessions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-admin-password': pass },
+          body: JSON.stringify({ sessions })
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Could not restore expired sessions');
+        const student = allStudents.find(item => Number(item.id) === Number(studentId));
+        if (student) {
+          student.remaining_sessions = data.remaining_sessions;
+          student.completed_sessions = data.completed_sessions;
+        }
+        alert(`${data.restored_sessions} session${data.restored_sessions === 1 ? '' : 's'} restored for ${data.student_name}.`);
+        await openStudentModal(studentId);
+      } catch (error) {
+        alert(error.message);
+      }
     }
 
     function closeStudentModal() {
