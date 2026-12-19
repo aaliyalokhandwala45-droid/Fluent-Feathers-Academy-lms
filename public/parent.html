@@ -2070,6 +2070,7 @@ setTimeout(() => {
     let checkedFeedbackSessions = new Set();
     let appConfig = { logoUrl: '/app-icon.png' };
     let parentPushSetupDone = false;
+    let parentPushPromptHandledThisSession = false;
     let parentInstallPromptEvent = null;
     let parentInstallDismissed = false;
     window.__ffParentPushToken = null;
@@ -2186,7 +2187,6 @@ setTimeout(() => {
           updateParentNotifyButton();
           return false;
         }
-        await loadConfig();
         if (!appConfig.firebase || !appConfig.firebaseVapidKey) {
           if (showErrors) alert('Push notifications are not fully configured yet.');
           updateParentNotifyButton();
@@ -2413,6 +2413,10 @@ setTimeout(() => {
         if (isAdminParentView()) return;
         if (!('Notification' in window) || !('serviceWorker' in navigator) || typeof firebase === 'undefined') return;
         if (!appConfig.firebase || !appConfig.firebaseVapidKey) return;
+        // This can be called from more than one login restoration path. Show one
+        // reminder per authenticated page session, rather than once per day.
+        if (parentPushPromptHandledThisSession) return;
+        parentPushPromptHandledThisSession = true;
         const parentEmail = sessionStorage.getItem('parentEmail')
           || (currentStudent && currentStudent.parent_email)
           || window.__ffParentPendingPushEmail
@@ -2427,16 +2431,10 @@ setTimeout(() => {
           return;
         }
         if (Notification.permission === 'denied') {
-          if (!wasPromptShownToday(PARENT_PUSH_PROMPT_KEY)) {
-            markPromptShownToday(PARENT_PUSH_PROMPT_KEY);
-            alert('App notifications are blocked for this browser. Please enable notifications for Fluent Feathers in your browser or phone settings.');
-          }
+          alert('Notifications are blocked for this browser. To receive class updates, enable Fluent Feathers notifications in your browser or phone settings.');
           if (parentEmail) reportParentAppStatus(parentEmail).catch(() => {});
           return;
         }
-        if (wasPromptShownToday(PARENT_PUSH_PROMPT_KEY)) return;
-
-        markPromptShownToday(PARENT_PUSH_PROMPT_KEY);
         const shouldEnable = window.confirm('Enable app notifications for class updates? Click OK, then allow notifications in the browser prompt.');
         if (!shouldEnable) {
           if (parentEmail) reportParentAppStatus(parentEmail).catch(() => {});
