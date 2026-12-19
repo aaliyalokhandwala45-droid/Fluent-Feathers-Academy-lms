@@ -27057,23 +27057,29 @@ function estimateWritingOriginalityRisk(storyText) {
 }
 
 function getDefaultWritingFeedback(storyText) {
-  const wordCount = (String(storyText || '').match(/\b\w+\b/g) || []).length;
+  const text = String(storyText || '');
+  const wordCount = (text.match(/\b\w+\b/g) || []).length;
   const risk = estimateWritingOriginalityRisk(storyText);
+  const issues = [];
+  if (/\bi\s+[a-z]+/i.test(text) && !/\bI\b/.test(text)) issues.push('capitalize “I”');
+  if (/\s+([,.!?;:])/u.test(text)) issues.push('remove spaces before punctuation');
+  if (/[a-z][.!?]\s+[a-z]/.test(text)) issues.push('capitalize the first word after a sentence ending');
+  const sentenceCount = (text.match(/[.!?]+(?=\s|$)/g) || []).length;
   return {
     score: wordCount >= 120 ? 78 : wordCount >= 60 ? 70 : 58,
-    grammar_feedback: 'Check subject-verb agreement and reread each sentence aloud to catch missing words.',
-    sentence_feedback: 'Try mixing short and longer sentences so the story has better rhythm.',
-    punctuation_feedback: 'Review full stops, commas, capital letters, and quotation marks if characters speak.',
+    grammar_feedback: issues.length ? `Check these details: ${issues.join('; ')}.` : 'No clear grammar issue was detected by the basic check. Read each sentence aloud and check that its subject and verb agree.',
+    sentence_feedback: `${sentenceCount} sentence ending${sentenceCount === 1 ? '' : 's'} detected across ${wordCount} words. Read the story aloud and split any sentence that is hard to say in one breath.`,
+    punctuation_feedback: /[^.!?]\s*$/.test(text) ? 'Add a final full stop, question mark, or exclamation mark.' : 'A basic punctuation check found no missing ending mark. Check commas and quotation marks around dialogue.',
     vocabulary_feedback: 'Use at least three words from the vocabulary bank and add stronger describing words.',
     structure_feedback: 'Make sure the story has a clear beginning, middle, problem, and ending.',
     strengths_summary: 'You submitted a complete creative writing attempt and stayed connected to the prompt.',
     improvement_suggestion: 'Add more sensory details and show what the character feels through actions.',
     originality_risk: risk,
     originality_notes: risk === 'high'
-      ? 'Possible AI-generated or plagiarised content. This is a review flag, so please ask the child to explain or rewrite parts in their own voice.'
+      ? 'This text has a few unusual style signals, which can happen for many reasons. This system does not compare against published sources, so it cannot determine plagiarism. Ask the student to explain their writing.'
       : risk === 'medium'
-        ? 'Some wording feels unusually polished or repetitive. Treat this as a review flag, not proof of plagiarism.'
-        : 'No strong AI-writing pattern was detected, but originality should still be confirmed by discussion.'
+        ? 'Some style signals are unusual or repetitive. This is not proof of AI use or plagiarism; this system does not compare against published sources.'
+        : 'No unusual style signal stood out in this basic check. This system does not compare against published sources, so it cannot confirm originality.'
   };
 }
 
@@ -27081,7 +27087,7 @@ async function reviewWritingWithAI({ prompt, storyTitle, storyText, imageUrl }) 
   let feedback = getDefaultWritingFeedback(storyText);
   if (!process.env.GROQ_API_KEY) return feedback;
 
-  const aiPrompt = `You are an English teacher reviewing a child's creative writing.
+  const aiPrompt = `You are an English teacher reviewing a child's creative writing. Be concrete and refer to exact short excerpts from the student's text (quote no more than 8 words at a time). Never give generic praise or claim an issue without evidence. If a category has no clear issue, say so and name one thing the student did well in that category. Give one actionable next step.
 Prompt genre: ${prompt.genre}
 Prompt: ${prompt.prompt_text}
 Story title: ${storyTitle || 'Untitled'}
@@ -27090,13 +27096,13 @@ ${storyText}
 Attached image URL if available: ${imageUrl || 'none'}
 
 Give kind, specific feedback for grammar, sentence formation, punctuation, vocabulary, structure, and originality.
-Originality/AI detection must be cautious: use "low", "medium", or "high" risk and explain that it is a signal, not proof. If the risk is high, say "Possible AI-generated or plagiarised content" in originality_notes.
+Originality checks are limited: do not claim plagiarism or AI authorship. There is no source-matching database. Use low/medium/high only for cautious style signals, state clearly they are not proof, and recommend a teacher discuss unusual passages with the student.
 Respond only as JSON:
 {
   "score": 0,
-  "grammar_feedback": "",
+  "grammar_feedback": "Name exact grammar errors and show a corrected example, or say none found.",
   "sentence_feedback": "",
-  "punctuation_feedback": "",
+  "punctuation_feedback": "Name exact punctuation/capitalization errors and corrected examples, or say none found.",
   "vocabulary_feedback": "",
   "structure_feedback": "",
   "strengths_summary": "",
@@ -27930,22 +27936,22 @@ app.post('/api/speaking/analyze', async (req, res) => {
         });
 
     let feedback = {
-      voice_pace: 'appropriate',
-      voice_volume: 'consistent',
-      voice_modulation: 'good',
+      voice_pace: 'not assessed',
+      voice_volume: 'not assessed',
+      voice_modulation: 'not assessed',
       filler_words_detected: false,
-      facial_expressiveness: 'engaged',
-      camera_engagement: 'good',
+      facial_expressiveness: 'not assessed',
+      camera_engagement: 'not assessed',
       hand_gestures_detected: false,
-      gesture_variety: 'good',
-      vocabulary_variety: 'varied',
-      sentence_construction: 'clear',
-      clarity_of_expression: 'clear',
-      presentation_confidence: 'good',
-      grammar_patterns: 'good',
-      strengths_summary: 'You made a great effort at speaking practice!',
-      improvement_suggestion: 'Keep practicing regularly to build confidence.',
-      language_feedback: 'Your language use was clear and appropriate.'
+      gesture_variety: 'not assessed',
+      vocabulary_variety: 'not assessed',
+      sentence_construction: 'not assessed',
+      clarity_of_expression: 'not assessed',
+      presentation_confidence: 'not assessed',
+      grammar_patterns: 'not assessed',
+      strengths_summary: 'Your recording was received. Feedback will focus on details that can be observed in the recording.',
+      improvement_suggestion: 'Try recording in a quiet, well-lit place with your face and upper body visible.',
+      language_feedback: 'Speech grammar and punctuation were not assessed because this activity does not create a transcript.'
     };
 
     try {
@@ -27953,7 +27959,7 @@ app.post('/api/speaking/analyze', async (req, res) => {
         throw new Error('AI analysis unavailable without Cloudinary URL and GROQ_API_KEY');
       }
 
-      const analysisPrompt = `Analyze this speaking practice video and provide educational feedback.
+      const analysisPrompt = `Analyze this child's speaking practice recording and provide educational feedback. Be specific to what is actually observable; never assume the child is absent, distracted, or making an error when the recording is unclear. If the person or audio cannot be assessed, say "not assessable" in the relevant field. Do not invent observations. Do not assess grammar or punctuation without a transcript.
 Focus on observable behaviors only:
 1. Voice delivery (pace, volume, modulation)
 2. Facial expressiveness (visible engagement with camera)
@@ -27962,19 +27968,21 @@ Focus on observable behaviors only:
 
 Respond in JSON with this structure (use lowercase strings):
 {
-  "voice_pace": "appropriate|slow|fast",
-  "voice_volume": "consistent|quiet|loud",
-  "voice_modulation": "good|minimal|excessive",
+  "voice_pace": "appropriate|slow|fast|not assessable",
+  "voice_volume": "consistent|quiet|loud|not assessable",
+  "voice_modulation": "good|minimal|excessive|not assessable",
   "filler_words_detected": false,
-  "facial_expression": "engaged|neutral|distracted",
-  "camera_engagement": "good|fair|minimal",
+  "facial_expression": "engaged|neutral|distracted|not assessable",
+  "camera_engagement": "good|fair|minimal|not assessable",
   "hand_gestures_detected": false,
-  "gesture_variety": "good|minimal|none",
-  "vocabulary": "varied|repetitive|limited",
-  "sentences": "clear|complex|fragmented",
-  "clarity": "clear|somewhat_clear|unclear",
-  "strengths": "specific observation",
-  "improvement": "actionable suggestion"
+  "gesture_variety": "good|minimal|none|not assessable",
+  "vocabulary": "varied|repetitive|limited|not assessed",
+  "sentences": "clear|complex|fragmented|not assessed",
+  "clarity": "clear|somewhat_clear|unclear|not assessed",
+  "strengths": "specific observation grounded in recording, or say not assessable",
+  "improvement": "one actionable suggestion grounded in recording, or a recording setup tip",
+  "grammar_patterns": "not assessed (no transcript)|specific observed pattern",
+  "language_feedback": "specific observation or state that speech text was not assessed"
 }`;
 
       const groqResponse = await axios.post('https://api.groq.com/openai/v1/chat/completions', {
@@ -28198,7 +28206,8 @@ app.post('/api/admin/learning-lab/generate-content', async (req, res) => {
           )
         : { rows: [] };
       const existingValues = [...existingResult.rows, ...archivedWords.rows].map(row => row.value).filter(Boolean);
-      const prompt = `You create high-quality English learning material for children.\nAge group: ${contentAgeGroup}. Difficulty: ${difficulty[contentAgeGroup]}.\nAvailability date: ${availableOn}.\n${contentConfig.instruction}\nDo not repeat or closely rephrase any existing material below.\nExisting material to avoid:\n${existingValues.length ? existingValues.slice(0, 100).map((value, index) => `${index + 1}. ${value}`).join('\n') : 'None'}\nReturn one valid JSON object only. Do not use markdown fences or add commentary.`;
+      const noveltySeed = `${contentAgeGroup}-${type}-${availableOn}`;
+      const prompt = `You create high-quality English learning material for children. Generate genuinely fresh material each day: rotate settings, characters, situations, skills, and vocabulary; avoid defaulting to the same common examples. Treat this daily seed as a cue for a different direction: ${noveltySeed}. For spelling, use a broad mix of useful, age-appropriate words and rotate word families/categories; avoid overusing the same easy household/animal words.\nAge group: ${contentAgeGroup}. Difficulty: ${difficulty[contentAgeGroup]}.\nAvailability date: ${availableOn}.\n${contentConfig.instruction}\nDo not repeat or closely rephrase any existing material below.\nExisting material to avoid:\n${existingValues.length ? existingValues.slice(0, 250).map((value, index) => `${index + 1}. ${value}`).join('\n') : 'None'}\nReturn one valid JSON object only. Do not use markdown fences or add commentary.`;
 
       let parsed = null;
       let parseError = null;
