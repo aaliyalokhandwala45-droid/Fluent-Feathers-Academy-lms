@@ -12289,6 +12289,22 @@ app.get('/api/dashboard/upcoming-classes', async (req, res) => {
      const studentRows = await executeQuery(`
        SELECT sa.session_id, sa.attendance, st.name as student_name, st.id as student_id,
               st.total_sessions, st.completed_sessions, st.remaining_sessions,
+              (
+                EXISTS (
+                  SELECT 1
+                  FROM payment_history ph
+                  WHERE ph.student_id = st.id
+                    AND COALESCE(ph.amount, 0) > 0
+                    AND LOWER(TRIM(COALESCE(ph.payment_status, 'paid'))) IN ('paid', 'completed')
+                )
+                OR EXISTS (
+                  SELECT 1
+                  FROM payment_renewals pr
+                  WHERE pr.student_id = st.id
+                    AND COALESCE(pr.amount, 0) > 0
+                    AND LOWER(TRIM(COALESCE(pr.status, 'paid'))) IN ('paid', 'completed')
+                )
+              ) AS has_paid_account,
               COALESCE((
                 SELECT COUNT(*)
                 FROM makeup_classes m
@@ -12297,12 +12313,26 @@ app.get('/api/dashboard/upcoming-classes', async (req, res) => {
        FROM session_attendance sa
        JOIN students st ON sa.student_id = st.id
        WHERE sa.session_id = ANY($1)
+         AND st.is_active = true
+         AND COALESCE(sa.attendance, 'Pending') NOT IN ('Cancelled', 'Cancelled by Parent', 'Excused', 'Unexcused', 'Absent', 'Missed')
        ORDER BY st.name
      `, [groupSessionIds]);
+
+     const paidStudentIds = [...new Set(studentRows.rows
+       .filter(row => row.has_paid_account)
+       .map(row => row.student_id))];
+     const balanceChecks = await Promise.all(paidStudentIds.map(async studentId => {
+       const balance = await getStudentSessionBalance(studentId);
+       const hasEntitlement = Number(balance?.paid_remaining_sessions) > 0
+         || Number(balance?.scheduled_makeup_credits) > 0;
+       return [String(studentId), hasEntitlement];
+     }));
+     const studentEntitlementById = new Map(balanceChecks);
 
      // Build a map of session_id -> students
      const studentMap = {};
      for (const row of studentRows.rows) {
+       if (!studentEntitlementById.get(String(row.student_id))) continue;
        if (!studentMap[row.session_id]) studentMap[row.session_id] = [];
        studentMap[row.session_id].push({
          name: row.student_name,
@@ -17838,17 +17868,19 @@ app.get('/api/students/:studentId/activity-logs', async (req, res) => {
   const id = req.adminStudentId || req.params.studentId;
   try {
     await ensureStudentActivityLogsTable();
-    const [studentResult, recorded, sessions, payments, renewals, credits] = await Promise.all([
+    const [studentResult, recorded, sessions, payments, renewals, firstPaidDateResult, credits] = await Promise.all([
       pool.query(`SELECT total_sessions, remaining_sessions, completed_sessions, COALESCE(NULLIF(parent_timezone, ''), NULLIF(timezone, ''), 'Asia/Kolkata') AS parent_timezone FROM students WHERE id = $1`, [id]),
       pool.query(`SELECT * FROM student_activity_logs WHERE student_id = $1 ORDER BY created_at DESC, id DESC LIMIT 200`, [id]),
       pool.query(`
         SELECT s.id, s.session_type, s.session_date, s.session_time, s.status, s.created_at,
                s.session_date + COALESCE(s.session_time, TIME '00:00:00') AS class_at,
+               sa.created_at AS attendance_created_at,
                COALESCE(sa.attendance, s.attendance) AS attendance,
                s.cancelled_by, s.teacher_notes
         FROM sessions s
         LEFT JOIN session_attendance sa ON sa.session_id = s.id AND sa.student_id = $1
-        WHERE s.student_id = $1 OR sa.student_id = $1
+        WHERE (LOWER(COALESCE(s.session_type, '')) = 'group' AND sa.student_id = $1)
+           OR (LOWER(COALESCE(s.session_type, '')) <> 'group' AND s.student_id = $1)
         ORDER BY CASE
           WHEN LOWER(COALESCE(sa.attendance, s.attendance, '')) IN ('present', 'completed')
             OR (LOWER(COALESCE(s.session_type, '')) <> 'group' AND LOWER(COALESCE(s.status, '')) = 'completed')
@@ -17866,6 +17898,22 @@ app.get('/api/students/:studentId/activity-logs', async (req, res) => {
         FROM payment_renewals WHERE student_id = $1 ORDER BY renewal_date DESC, id DESC LIMIT 200
       `, [id]),
       pool.query(`
+        SELECT MIN(payment_date) AS first_paid_date
+        FROM (
+          SELECT payment_date::date AS payment_date
+          FROM payment_history
+          WHERE student_id = $1
+            AND COALESCE(amount, 0) > 0
+            AND LOWER(TRIM(COALESCE(payment_status, 'paid'))) IN ('paid', 'completed')
+          UNION ALL
+          SELECT renewal_date::date AS payment_date
+          FROM payment_renewals
+          WHERE student_id = $1
+            AND COALESCE(amount, 0) > 0
+            AND LOWER(TRIM(COALESCE(status, 'paid'))) IN ('paid', 'completed')
+        ) paid_dates
+      `, [id]),
+      pool.query(`
         SELECT m.id, m.reason, m.credit_date, m.status, m.used_date, m.scheduled_date,
                m.scheduled_time, m.created_at, m.added_by, m.original_session_id,
                original.session_date AS original_class_date,
@@ -17879,16 +17927,60 @@ app.get('/api/students/:studentId/activity-logs', async (req, res) => {
     ]);
     const parentTimezone = normalizeTimezone(studentResult.rows[0]?.parent_timezone || 'Asia/Kolkata');
     const balanceSnapshot = await getStudentSessionBalance(id);
+    const rawFirstPaidDate = firstPaidDateResult.rows[0]?.first_paid_date;
+    const firstPaidDate = rawFirstPaidDate
+      ? rawFirstPaidDate instanceof Date
+        ? rawFirstPaidDate.toISOString().slice(0, 10)
+        : String(rawFirstPaidDate).slice(0, 10)
+      : null;
 
     const localizeDateTime = (date, time) => {
       if (!date || !time) return null;
       const local = formatUTCToLocal(date, time, parentTimezone);
       return { date: local.date, time: local.time };
     };
+    const localDateKey = (date, time) => {
+      if (!date || !time) return null;
+      const dateText = date instanceof Date ? date.toISOString().slice(0, 10) : String(date).slice(0, 10);
+      const timeText = String(time).slice(0, 8).padEnd(8, ':00');
+      const instant = new Date(`${dateText}T${timeText}Z`);
+      if (Number.isNaN(instant.getTime())) return null;
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: parentTimezone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }).formatToParts(instant);
+      const fields = Object.fromEntries(parts.map(part => [part.type, part.value]));
+      return `${fields.year}-${fields.month}-${fields.day}`;
+    };
+    const dateKey = value => value instanceof Date
+      ? value.toISOString().slice(0, 10)
+      : String(value || '').slice(0, 10);
+    const isGroupSessionBeforePaidEnrollment = session => {
+      if (String(session.session_type || '').toLowerCase() !== 'group') return false;
+      if (!firstPaidDate) return true;
+
+      const localClassDate = localDateKey(session.session_date, session.session_time || '00:00:00');
+      const attendanceCreatedDate = dateKey(session.attendance_created_at);
+      return !localClassDate
+        || localClassDate < firstPaidDate
+        || !attendanceCreatedDate
+        || attendanceCreatedDate < firstPaidDate;
+    };
+    const hiddenGroupSessionIds = new Set(
+      sessions.rows
+        .filter(isGroupSessionBeforePaidEnrollment)
+        .map(session => Number(session.id))
+    );
     const logs = recorded.rows
       // The domain tables below are the source of truth for these event types,
       // including records created before activity logging was introduced.
-      .filter(row => !['schedule', 'payment', 'makeup_schedule'].includes(row.action_type))
+      .filter(row => {
+        if (['schedule', 'payment', 'makeup_schedule'].includes(row.action_type)) return false;
+        const sessionId = Number(row.metadata?.session_id);
+        return !Number.isFinite(sessionId) || !hiddenGroupSessionIds.has(sessionId);
+      })
       .map(row => {
         const metadata = row.metadata && typeof row.metadata === 'object' ? { ...row.metadata } : {};
         let details = row.details || '';
@@ -17917,6 +18009,7 @@ app.get('/api/students/:studentId/activity-logs', async (req, res) => {
       });
 
     for (const s of sessions.rows) {
+      if (isGroupSessionBeforePaidEnrollment(s)) continue;
       const localClassTime = formatUTCToLocal(s.session_date, s.session_time || '00:00:00', parentTimezone);
       const isCancelled = ['cancelled', 'cancelled by parent'].includes(String(s.status || '').toLowerCase());
       const hasCancellationLog = recorded.rows.some(row =>
@@ -17941,7 +18034,9 @@ app.get('/api/students/:studentId/activity-logs', async (req, res) => {
         title: isCancelled ? 'Class cancelled' : isNoShow ? 'No-show · no makeup credit' : isExcused ? 'Class excused · makeup credit added' : isCompleted ? 'Class attended' : 'Class scheduled',
         details: `${classKind} class · ${sessionWhen}${s.cancelled_by ? ` · Cancelled by ${s.cancelled_by}` : ''}${s.teacher_notes ? ` · ${s.teacher_notes}` : ''}`,
         metadata: { session_id: s.id, class_date: localClassTime.date, class_time: s.session_time ? localClassTime.time : null, attendance: s.attendance || null, status: s.status },
-        created_at: hasClassOutcome ? s.class_at || s.session_date : s.created_at || s.class_at || s.session_date
+        created_at: hasClassOutcome
+          ? s.class_at || s.session_date
+          : s.attendance_created_at || s.created_at || s.class_at || s.session_date
       });
     }
     for (const p of payments.rows) {
