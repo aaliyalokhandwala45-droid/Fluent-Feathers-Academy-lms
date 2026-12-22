@@ -15518,16 +15518,8 @@ app.get('/api/sessions/:sessionId/group-attendance', async (req, res) => {
 
         let students;
         if (hasBookings.rows.length > 0) {
-          // Group uses per-student booking - only add students who have attendance records for OTHER sessions in this group
-          // (they were booked but not yet for this specific session)
-          students = await pool.query(`
-            SELECT DISTINCT s.id as student_id, s.name as student_name, 'Pending' as attendance
-            FROM students s
-            INNER JOIN session_attendance sa2 ON sa2.student_id = s.id
-            INNER JOIN sessions s2 ON sa2.session_id = s2.id AND s2.group_id = $1
-            WHERE s.group_id = $1 AND s.is_active = true
-            ORDER BY s.name
-          `, [groupId]);
+          // In booking-managed groups, a missing record means the student was not booked for this session.
+          return res.json([]);
         } else {
           // Legacy: no booking records exist yet, add all active group members enrolled before session date
           students = await pool.query(`
