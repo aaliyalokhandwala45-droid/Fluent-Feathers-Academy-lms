@@ -5635,7 +5635,13 @@ async function getParentPortalStudentsByEmail(parentEmail, db = pool) {
           )
       ), 0) as unresolved_group_missed_sessions
     FROM students s
-    LEFT JOIN parent_credentials pc ON LOWER(pc.parent_email) = LOWER(s.parent_email)
+    LEFT JOIN LATERAL (
+      SELECT credential.timezone
+      FROM parent_credentials credential
+      WHERE LOWER(TRIM(credential.parent_email)) = LOWER(TRIM(s.parent_email))
+      ORDER BY credential.id DESC
+      LIMIT 1
+    ) pc ON true
     WHERE LOWER(s.parent_email) = LOWER($1) AND s.is_active = true
   `, [parentEmail]);
 
@@ -14082,7 +14088,7 @@ app.get('/api/groups/:groupId/matching-private-sessions', async (req, res) => {
           existing_group_session_id: groupSessionMap.get(key)?.id || null,
           existing_group_session_status: groupSessionMap.get(key)?.status || null,
           matches_group_timing: groupTimingKeys.has(
-            getSessionGroupTimingPatternKey(row.session_date, row.session_time)
+            getSessionGroupTimingPatternKey(row.session_date, row.session_time, group.timezone)
           )
         });
       }
@@ -14148,7 +14154,8 @@ app.post('/api/groups/:groupId/enroll-students', async (req, res) => {
     for (const session of privateSessions) {
       const patternKey = getSessionGroupTimingPatternKey(
         session.session_date,
-        session.session_time
+        session.session_time,
+        group.timezone
       );
       if (!groupTimingKeys.has(patternKey)) continue;
       const slotKey = getSessionSlotKey(session.session_date, session.session_time);
@@ -17720,7 +17727,7 @@ app.get('/api/students/:studentId/activity-logs', async (req, res) => {
   try {
     await ensureStudentActivityLogsTable();
     const [studentResult, recorded, sessions, payments, renewals, credits] = await Promise.all([
-      pool.query(`SELECT COALESCE(NULLIF(parent_timezone, ''), NULLIF(timezone, ''), 'Asia/Kolkata') AS parent_timezone FROM students WHERE id = $1`, [id]),
+      pool.query(`SELECT total_sessions, remaining_sessions, completed_sessions, COALESCE(NULLIF(parent_timezone, ''), NULLIF(timezone, ''), 'Asia/Kolkata') AS parent_timezone FROM students WHERE id = $1`, [id]),
       pool.query(`SELECT * FROM student_activity_logs WHERE student_id = $1 ORDER BY created_at DESC, id DESC LIMIT 200`, [id]),
       pool.query(`
         SELECT s.id, s.session_type, s.session_date, s.session_time, s.status, s.created_at,
@@ -17759,6 +17766,7 @@ app.get('/api/students/:studentId/activity-logs', async (req, res) => {
       `, [id])
     ]);
     const parentTimezone = normalizeTimezone(studentResult.rows[0]?.parent_timezone || 'Asia/Kolkata');
+    const balanceSnapshot = await getStudentSessionBalance(id);
 
     const localizeDateTime = (date, time) => {
       if (!date || !time) return null;
@@ -17806,30 +17814,35 @@ app.get('/api/students/:studentId/activity-logs', async (req, res) => {
       if (isCancelled && hasCancellationLog) continue;
       const attendance = String(s.attendance || '').toLowerCase();
       const status = String(s.status || '').toLowerCase();
+      const isNoShow = ['unexcused', 'absent', 'missed'].includes(attendance) || ['unexcused', 'absent', 'missed'].includes(status);
+      const isExcused = attendance === 'excused' || status === 'excused';
       const isCompleted = ['completed', 'present'].includes(attendance) ||
         (!attendance || attendance === 'pending') &&
         String(s.session_type || '').toLowerCase() !== 'group' &&
         status === 'completed';
+      const hasClassOutcome = isNoShow || isExcused || isCompleted;
+      const sessionWhen = `${localClassTime.date}${s.session_time ? ` at ${localClassTime.time}` : ''}`;
+      const classKind = s.session_type || 'Class';
       logs.push({
-        id: `session-${s.id}`,
-        action_type: isCancelled ? 'cancel' : isCompleted ? 'class' : 'schedule',
-        title: isCancelled ? 'Class cancelled' : isCompleted ? 'Class attended' : 'Class scheduled',
-        details: `${s.session_type || 'Class'} class on ${localClassTime.date}${s.session_time ? ` at ${localClassTime.time}` : ''}${s.cancelled_by ? `; cancelled by ${s.cancelled_by}` : ''}${s.teacher_notes ? `; ${s.teacher_notes}` : ''}`,
-        metadata: { session_id: s.id, class_date: localClassTime.date, class_time: s.session_time ? localClassTime.time : null, status: s.status },
-        created_at: isCompleted ? s.class_at || s.session_date : s.created_at || s.class_at || s.session_date
+        id: `session-${s.id}-${attendance || status}`,
+        action_type: isCancelled ? 'cancel' : isNoShow ? 'no_show' : isExcused ? 'makeup_credit' : isCompleted ? 'class' : 'schedule',
+        title: isCancelled ? 'Class cancelled' : isNoShow ? 'No-show · no makeup credit' : isExcused ? 'Class excused · makeup credit added' : isCompleted ? 'Class attended' : 'Class scheduled',
+        details: `${classKind} class · ${sessionWhen}${s.cancelled_by ? ` · Cancelled by ${s.cancelled_by}` : ''}${s.teacher_notes ? ` · ${s.teacher_notes}` : ''}`,
+        metadata: { session_id: s.id, class_date: localClassTime.date, class_time: s.session_time ? localClassTime.time : null, attendance: s.attendance || null, status: s.status },
+        created_at: hasClassOutcome ? s.class_at || s.session_date : s.created_at || s.class_at || s.session_date
       });
     }
     for (const p of payments.rows) {
       logs.push({
         id: `payment-${p.id}`, action_type: 'payment', title: 'Payment recorded',
-        details: `${p.currency || ''} ${p.amount}${p.payment_method ? ` via ${p.payment_method}` : ''}${p.sessions_covered ? `; ${p.sessions_covered} sessions` : ''}${p.notes ? `; ${p.notes}` : ''}`,
+        details: `Paid ${p.currency || ''} ${p.amount}${p.payment_method ? ` by ${p.payment_method}` : ''}${p.sessions_covered ? ` · ${p.sessions_covered} sessions covered` : ''}${p.notes ? ` · ${p.notes}` : ''}`,
         metadata: { receipt_number: p.receipt_number }, created_at: p.payment_date
       });
     }
     for (const p of renewals.rows) {
       logs.push({
         id: `renewal-${p.id}`, action_type: 'payment', title: 'Payment renewal recorded',
-        details: `${p.currency || ''} ${p.amount}${p.payment_method ? ` via ${p.payment_method}` : ''}${p.sessions_added ? `; ${p.sessions_added} sessions added` : ''}${p.notes ? `; ${p.notes}` : ''}`,
+        details: `Paid ${p.currency || ''} ${p.amount}${p.payment_method ? ` by ${p.payment_method}` : ''}${p.sessions_added ? ` · ${p.sessions_added} sessions added` : ''}${p.notes ? ` · ${p.notes}` : ''}`,
         metadata: { renewal_id: p.id }, created_at: p.renewal_date
       });
     }
@@ -17848,11 +17861,25 @@ app.get('/api/students/:studentId/activity-logs', async (req, res) => {
     logs.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
     const result = logs.slice(0, 500);
 
+    const currentStudent = studentResult.rows[0] || {};
+    const today = new Date().toISOString().slice(0, 10);
+    const bookedSessions = sessions.rows.filter(session =>
+      String(session.session_date || '').slice(0, 10) >= today &&
+      ['pending', 'scheduled'].includes(String(session.status || '').toLowerCase()) &&
+      !['cancelled', 'cancelled by parent', 'excused', 'unexcused', 'absent', 'missed'].includes(String(session.attendance || '').toLowerCase())
+    ).length;
     res.json({
       logs: result,
       windowDays: null,
       includeAll: true,
-      total: result.length
+      total: result.length,
+      summary: {
+        total: parseInt(currentStudent.total_sessions, 10) || 0,
+        completed: parseInt(balanceSnapshot?.completed_sessions ?? currentStudent.completed_sessions, 10) || 0,
+        remaining: parseInt(balanceSnapshot?.remaining_sessions ?? currentStudent.remaining_sessions, 10) || 0,
+        makeupAvailable: credits.rows.filter(row => String(row.status || '').toLowerCase() === 'available').length,
+        booked: bookedSessions
+      }
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -25316,14 +25343,24 @@ function getGroupTimingPatternKey(dayOfWeek, sessionTime, sessionDate) {
     : '';
 }
 
-function getSessionGroupTimingPatternKey(sessionDate, sessionTime) {
+function getSessionGroupTimingPatternKey(sessionDate, sessionTime, timezone) {
   const date = sessionDate instanceof Date
     ? sessionDate.toISOString().slice(0, 10)
     : String(sessionDate || '').slice(0, 10);
-  const dateValue = new Date(`${date}T00:00:00Z`);
-  if (Number.isNaN(dateValue.getTime())) return '';
-  const day = dateValue.getUTCDay();
-  return getGroupTimingPatternKey(day, sessionTime);
+  const time = String(sessionTime || '').slice(0, 8);
+  const instant = new Date(`${date}T${time}Z`);
+  if (Number.isNaN(instant.getTime())) return '';
+
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone || 'Asia/Kolkata',
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23'
+  }).formatToParts(instant);
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  const day = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(values.weekday);
+  return getGroupTimingPatternKey(day, `${values.hour}:${values.minute}`);
 }
 
 app.post('/api/groups/:groupId/merge-matching-sessions', async (req, res) => {
@@ -25386,7 +25423,7 @@ app.post('/api/groups/:groupId/merge-matching-sessions', async (req, res) => {
       const existingGroupSession = groupSessionMap.get(key);
 
       if (slotRows.length < 2 && !existingGroupSession
-        && !groupTimingKeys.has(getSessionGroupTimingPatternKey(session_date, session_time))) continue;
+        && !groupTimingKeys.has(getSessionGroupTimingPatternKey(session_date, session_time, group.timezone))) continue;
 
       const mergedGroupStatus = groupStatusForMergedSlot(slotRows, existingGroupSession?.status);
       let groupSession = existingGroupSession

@@ -853,7 +853,7 @@
           <div><strong>Name:</strong> <span id="displayName">-</span></div>
           <div><strong>Age:</strong> <span id="displayGrade">-</span></div>
         </div>
-        <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; text-align: center;">
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 10px; text-align: center;">
           <div style="background: #f7fafc; padding: 12px; border-radius: 8px;">
             <div style="font-size: 1.5rem; font-weight: bold; color: #2d3748;" id="displayTotal">-</div>
             <div style="font-size: 0.75rem; color: #718096;">Total</div>
@@ -869,6 +869,10 @@
           <div style="background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%); padding: 12px; border-radius: 8px;">
             <div style="font-size: 1.5rem; font-weight: bold; color: white;" id="displayMakeup">0</div>
             <div style="font-size: 0.75rem; color: white;">Makeup</div>
+          </div>
+          <div style="background: #fed7d7; padding: 12px; border-radius: 8px;" title="Classes marked unexcused, absent, or no-show">
+            <div style="font-size: 1.5rem; font-weight: bold; color: #9b2c2c;" id="displayNoShow">0</div>
+            <div style="font-size: 0.75rem; color: #9b2c2c;">Unexcused / No-show</div>
           </div>
         </div>
       </div>
@@ -924,8 +928,15 @@
 
       <div id="activityLogTab" class="tab-content">
         <div class="section">
-          <h2 style="color: #B05D9E; margin-bottom: 8px;"> Activity Log</h2>
-          <p style="color: #718096; margin-bottom: 18px;">Full record of payments, class schedules, cancellations, reschedules, and makeup credit activity for <span id="activityLogStudentName">this student</span>.</p>
+          <h2 style="color: #B05D9E; margin-bottom: 8px;">Activity at a glance</h2>
+          <p style="color: #718096; margin-bottom: 18px;">Clear class, attendance, payment, and makeup updates for <span id="activityLogStudentName">this student</span>.</p>
+          <div id="activityLogSummary" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-bottom:14px;"></div>
+          <div id="activityLogFilters" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+            <button type="button" class="btn" onclick="setActivityLogFilter('all')">All updates</button>
+            <button type="button" class="btn" onclick="setActivityLogFilter('classes')">Classes</button>
+            <button type="button" class="btn" onclick="setActivityLogFilter('payments')">Payments</button>
+            <button type="button" class="btn" onclick="setActivityLogFilter('makeup')">Makeup</button>
+          </div>
           <div id="activityLogContainer">
             <p style="text-align: center; color: #718096;">Loading activity log...</p>
           </div>
@@ -3103,6 +3114,18 @@ setTimeout(() => {
     }
 
     function handleMultipleStudents(students, skipSave = false) {
+      // Older login snapshots or duplicate parent credential rows can contain
+      // the same child more than once. A child is identified by student id.
+      const originalStudentCount = Array.isArray(students) ? students.length : 0;
+      const uniqueStudents = [];
+      const seenStudentIds = new Set();
+      for (const student of (Array.isArray(students) ? students : [])) {
+        const studentId = String(student?.id ?? '');
+        if (!studentId || seenStudentIds.has(studentId)) continue;
+        seenStudentIds.add(studentId);
+        uniqueStudents.push(student);
+      }
+      students = uniqueStudents;
       allMyStudents = students;
       document.querySelector('.container')?.classList.add('parent-dashboard-open');
       document.getElementById('loginSection').style.display = 'none';
@@ -3119,7 +3142,7 @@ setTimeout(() => {
       promptEnableParentPushIfNeeded().catch(() => {});
 
       // Store session in localStorage for persistent login (unless restoring from storage)
-      if (!skipSave) {
+      if (!skipSave || students.length !== originalStudentCount) {
         const parentEmail = parentEmailInput || parentEmailFromData;
         localStorage.setItem('parentSession', JSON.stringify({
           email: parentEmail,
@@ -3190,6 +3213,7 @@ setTimeout(() => {
       document.getElementById('displayTotal').textContent = currentStudent.total_sessions;
       document.getElementById('displayCompleted').textContent = currentStudent.completed_sessions || 0;
       document.getElementById('displayRemaining').textContent = currentStudent.remaining_sessions || 0;
+      document.getElementById('displayNoShow').textContent = currentStudent.missed_sessions || 0;
 
       if (allMyStudents && allMyStudents.length > 1) {
         document.getElementById('currentChildBadge').style.display = 'inline-block';
@@ -5948,9 +5972,25 @@ setTimeout(() => {
         buildSerialNumbers(sessions);
 
         const today = new Date().toISOString().split('T')[0];
+        // Group batches can contain sessions from before a child joined. Start
+        // their visible history at the first class that actually reached an
+        // outcome for this child, so older batch records do not leak into Past.
+        const firstClassDate = sessions
+          .filter(s => {
+            const status = String(s.status || '').trim().toLowerCase();
+            const attendance = String(s.student_attendance || '').trim().toLowerCase();
+            return s.source_type === 'Group'
+              ? ['present', 'absent', 'unexcused'].includes(attendance)
+              : ['completed', 'missed', 'unexcused'].includes(status);
+          })
+          .map(s => getDateStr(s.session_date))
+          .filter(Boolean)
+          .sort()[0] || null;
         allPastSessions = sessions.filter(s => {
           if (!s.session_date) return false;
-          return s.session_date < today || ['Completed', 'Missed'].includes(s.status);
+          const sessionDate = getDateStr(s.session_date);
+          if (!firstClassDate || sessionDate < firstClassDate) return false;
+          return sessionDate < today || ['Completed', 'Missed'].includes(s.status);
         }).sort((a, b) => {
           // Sort by date descending (most recent first)
           const dA = getDateStr(a.session_date);
@@ -6180,7 +6220,9 @@ setTimeout(() => {
           // Convert status to attendance display
           // For group sessions, use student_attendance; for private, use session status
           let attendanceDisplay = '-';
-          if (s.source_type === 'Group') {
+          if (s.source_type === 'Group' && s.status === 'Cancelled' && s.cancelled_by === 'Teacher') {
+            attendanceDisplay = `<span style="color:#718096;">Cancelled by teacher</span>`;
+          } else if (s.source_type === 'Group') {
             // Group session - use individual student attendance
             if (s.student_attendance === 'Present') {
               attendanceDisplay = `<span style="color:#38a169; font-weight:600;"> Present</span>`;
@@ -6189,7 +6231,7 @@ setTimeout(() => {
             } else if (s.student_attendance === 'Excused') {
               attendanceDisplay = `<span style="color:#e53e3e; font-weight:600;"> Absent</span><br><small style="color:#718096;"> Recording available to catch up</small><br><span style="background:#f6ad55; color:#744210; padding:2px 8px; border-radius:10px; font-size:0.75rem; font-weight:600;"> Makeup credit added</span>`;
             } else if (s.student_attendance === 'Unexcused') {
-              attendanceDisplay = `<span style="color:#e53e3e; font-weight:600;"> Absent</span><br><small style="color:#718096;"> Recording available to catch up</small>`;
+              attendanceDisplay = `<span style="color:#e53e3e; font-weight:600;"> No-show</span><br><small style="color:#718096;">Unexcused absence · No makeup credit added</small><br><small style="color:#718096;">Recording available to catch up</small>`;
             } else if (s.status === 'Completed') {
               attendanceDisplay = `<span style="color:#718096;">Pending</span>`;
             } else {
@@ -6199,8 +6241,8 @@ setTimeout(() => {
             // Private session - use session status
             if (s.status === 'Completed') {
               attendanceDisplay = `<span style="color:#38a169; font-weight:600;"> Present</span>`;
-            } else if (s.status === 'Missed') {
-              attendanceDisplay = `<span style="color:#e53e3e; font-weight:600;"> Absent</span>`;
+            } else if (s.status === 'Missed' || s.status === 'Unexcused') {
+              attendanceDisplay = `<span style="color:#e53e3e; font-weight:600;"> No-show</span><br><small style="color:#718096;">Unexcused absence · No makeup credit added</small>`;
             } else if (s.status === 'Cancelled' || s.status === 'Cancelled by Parent') {
               const cancelledByText = s.cancelled_by ? ` (by ${s.cancelled_by})` : '';
               attendanceDisplay = `<span style="color:#718096;">Cancelled${cancelledByText}</span>`;
@@ -6754,6 +6796,44 @@ setTimeout(() => {
       if (dialog.open) dialog.close();
     }
 
+    let activityLogEntries = [];
+    let activityLogFilter = 'all';
+    let activityLogShowAll = false;
+
+    function setActivityLogFilter(filter) {
+      activityLogFilter = filter;
+      activityLogShowAll = false;
+      renderActivityLogEntries();
+    }
+
+    function renderActivityLogEntries() {
+      const container = document.getElementById('activityLogContainer');
+      if (!container) return;
+      const classTypes = new Set(['schedule', 'cancel', 'reschedule', 'class', 'no_show']);
+      const filtered = activityLogEntries.filter(log => activityLogFilter === 'classes'
+        ? classTypes.has(log.action_type)
+        : activityLogFilter === 'payments' ? log.action_type === 'payment'
+        : activityLogFilter === 'makeup' ? ['makeup_credit', 'makeup_schedule'].includes(log.action_type) : true);
+      const visible = activityLogShowAll ? filtered : filtered.slice(0, 10);
+      if (!filtered.length) {
+        container.innerHTML = '<div class="empty-state"><strong>No matching updates</strong><span>Choose another filter to see more activity.</span></div>';
+        return;
+      }
+      const colors = { payment: '#38a169', schedule: '#805ad5', cancel: '#e53e3e', reschedule: '#f59e0b', class: '#38b2ac', no_show: '#c53030', makeup_schedule: '#ed64a6', makeup_credit: '#d69e2e', default: '#4a5568' };
+      const formatDate = value => {
+        const date = value ? new Date(value) : null;
+        return date && !Number.isNaN(date.getTime()) ? date.toLocaleString(undefined, { timeZone: getPortalTimezone(), dateStyle: 'medium', timeStyle: 'short' }) : 'Date unavailable';
+      };
+      container.innerHTML = `${visible.map(log => {
+        const action = String(log.action_type || 'event');
+        const color = colors[action] || colors.default;
+        return `<article style="display:flex;gap:10px;background:#fff;border:1px solid #edf2f7;border-left:4px solid ${color};border-radius:9px;padding:11px 13px;margin-bottom:8px;">
+          <div style="min-width:0;flex:1"><div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap"><strong style="color:#2d3748">${escapeHtml(log.title || action.replace(/_/g, ' '))}</strong><time style="font-size:.8rem;color:#718096">${escapeHtml(formatDate(log.created_at))}</time></div>
+          ${log.details ? `<div style="margin-top:4px;color:#4a5568;font-size:.88rem;line-height:1.4">${escapeHtml(log.details)}</div>` : ''}</div>
+        </article>`;
+      }).join('')}${filtered.length > 10 ? `<button type="button" class="btn" onclick="activityLogShowAll=${!activityLogShowAll};renderActivityLogEntries()" style="width:100%">${activityLogShowAll ? 'Show recent 10' : `Show all ${filtered.length} updates`}</button>` : ''}`;
+    }
+
     async function loadActivityLog() {
       const studentName = currentStudent?.name || currentStudent?.student_name || 'this student';
       const studentNameEl = document.getElementById('activityLogStudentName');
@@ -6763,6 +6843,21 @@ setTimeout(() => {
         if (!res.ok) throw new Error('Unable to load activity log');
         const payload = await res.json();
         const logs = Array.isArray(payload?.logs) ? payload.logs : [];
+        activityLogEntries = logs;
+        activityLogFilter = 'all';
+        activityLogShowAll = false;
+        const summary = payload?.summary || {};
+        const summaryEl = document.getElementById('activityLogSummary');
+        const items = [
+          ['Total sessions', summary.total ?? currentStudent?.total_sessions ?? 0, '#edf2f7', '#2d3748'],
+          ['Sessions left', summary.remaining ?? currentStudent?.remaining_sessions ?? 0, '#feebc8', '#9c4221'],
+          ['Booked ahead', summary.booked ?? 0, '#e9d8fd', '#553c9a'],
+          ['Completed', summary.completed ?? currentStudent?.completed_sessions ?? 0, '#c6f6d5', '#276749'],
+          ['Makeup credits', summary.makeupAvailable ?? currentStudent?.available_makeup_credits ?? 0, '#fed7e2', '#97266d']
+        ];
+        if (summaryEl) summaryEl.innerHTML = items.map(([label, value, bg, fg]) => `<div style="background:${bg};color:${fg};padding:10px;border-radius:8px;text-align:center"><strong style="display:block;font-size:1.2rem">${escapeHtml(value)}</strong><span style="font-size:.76rem">${label}</span></div>`).join('');
+        renderActivityLogEntries();
+        return;
         const container = document.getElementById('activityLogContainer');
         if (logs.length === 0) {
           container.innerHTML = '<div class="empty-state"><strong>No activity to show yet</strong><span>Class schedules, cancellations, payments, and makeup credit updates will appear here as they happen.</span></div>';
