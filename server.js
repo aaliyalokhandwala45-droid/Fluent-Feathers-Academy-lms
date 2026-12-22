@@ -15630,6 +15630,26 @@ app.get('/api/sessions/:sessionId/group-attendance', async (req, res) => {
       );
     }
 
+    const hasMarkedRosterAttendance = result.rows.some(row =>
+      ['present', 'excused', 'unexcused', 'absent'].includes(
+        String(row.attendance || '').trim().toLowerCase()
+      )
+    );
+    const hasPendingRosterAttendance = result.rows.some(row =>
+      String(row.attendance || 'Pending').trim().toLowerCase() === 'pending'
+    );
+    if (hasMarkedRosterAttendance && !hasPendingRosterAttendance) {
+      const completedSession = await pool.query(`
+        UPDATE sessions
+        SET status = 'Completed'
+        WHERE id = $1
+          AND session_type = 'Group'
+          AND status IN ('Pending', 'Scheduled')
+        RETURNING id
+      `, [req.params.sessionId]);
+      if (completedSession.rows.length > 0) clearAdminDashboardCache();
+    }
+
     res.type('application/json');
     res.json(result.rows);
   } catch (err) {

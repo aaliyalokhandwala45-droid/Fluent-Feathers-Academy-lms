@@ -8221,10 +8221,10 @@ if (dueEl) {
           if (sessionNumberCell && (status === 'Excused' || status === 'Unexcused' || status === 'Pending')) {
             sessionNumberCell.textContent = '-';
           }
-          if (sessionNumberCell && status === 'Present') {
+          if (sessionNumberCell) {
             try {
               const refreshed = await fetch(`/api/sessions/${sessionId}/group-attendance`);
-              if (refreshed.ok) {
+              if (refreshed.ok && status === 'Present') {
                 const rows = await refreshed.json();
                 const updatedStudent = rows.find(row => String(row.student_id) === String(studentId));
                 sessionNumberCell.textContent = updatedStudent?.student_session_number ? `#${updatedStudent.student_session_number}` : '-';
