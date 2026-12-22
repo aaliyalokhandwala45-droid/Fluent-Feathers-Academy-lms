@@ -13893,6 +13893,34 @@ app.post('/api/groups/:groupId/set-timings', async (req, res) => {
   try {
     const groupId = req.params.groupId;
     const { startDate, numWeeks, time1, time2, selectedDays } = req.body;
+    const weeks = Number(numWeeks);
+    const startDateValue = String(startDate || '').slice(0, 10);
+    const start = new Date(`${startDateValue}T00:00:00.000Z`);
+    const isValidTime = value => /^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(String(value || ''));
+    const validDays = Array.isArray(selectedDays)
+      && selectedDays.length > 0
+      && selectedDays.every(dayInfo =>
+        Number.isInteger(Number(dayInfo.day))
+        && Number(dayInfo.day) >= 0
+        && Number(dayInfo.day) <= 6
+        && [1, 2].includes(Number(dayInfo.timeSlot))
+      )
+      && new Set(selectedDays.map(dayInfo => Number(dayInfo.day))).size === selectedDays.length;
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDateValue)
+      || Number.isNaN(start.getTime())
+      || start.toISOString().slice(0, 10) !== startDateValue) {
+      return res.status(400).json({ error: 'Enter a valid start date.' });
+    }
+    if (!Number.isInteger(weeks) || weeks < 1 || weeks > 52) {
+      return res.status(400).json({ error: 'Number of weeks must be between 1 and 52.' });
+    }
+    if (!isValidTime(time1) || (time2 && !isValidTime(time2))) {
+      return res.status(400).json({ error: 'Enter a valid class time.' });
+    }
+    if (!validDays || (selectedDays.some(dayInfo => Number(dayInfo.timeSlot) === 2) && !time2)) {
+      return res.status(400).json({ error: 'Select at least one valid weekday and assign an available time.' });
+    }
 
     const group = (await client.query('SELECT * FROM groups WHERE id = $1', [groupId])).rows[0];
     if (!group) return res.status(404).json({ error: 'Group not found' });
@@ -13903,8 +13931,7 @@ app.post('/api/groups/:groupId/set-timings', async (req, res) => {
     await client.query('DELETE FROM group_timings WHERE group_id = $1', [groupId]);
 
     // Insert new timings
-    const start = new Date(`${String(startDate).slice(0, 10)}T00:00:00.000Z`);
-    for (let week = 0; week < numWeeks; week++) {
+    for (let week = 0; week < weeks; week++) {
       for (const dayInfo of selectedDays) {
         const classDate = new Date(start);
         const daysUntilSelectedDay = (Number(dayInfo.day) - start.getUTCDay() + 7) % 7;
