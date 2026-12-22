@@ -5868,6 +5868,7 @@ function mapStudentSessionBalance(studentRow) {
     return {
       completed_sessions: displayedCompletedSessions,
       missed_sessions: missedSessions,
+      no_show_sessions: computedMissedSessions,
       paid_remaining_sessions: paidRemainingSessions,
       remaining_sessions: visibleRemainingSessions,
       bookable_paid_sessions: Math.max(paidRemainingSessions - regularPrivatePending - regularGroupPending, 0),
@@ -5891,6 +5892,7 @@ function mapStudentSessionBalance(studentRow) {
   return {
     completed_sessions: displayedCompletedSessions,
     missed_sessions: missedSessions,
+    no_show_sessions: computedMissedSessions,
     paid_remaining_sessions: paidRemainingSessions,
     remaining_sessions: visibleRemainingSessions,
     bookable_paid_sessions: bookablePaidSessions,
@@ -14244,6 +14246,79 @@ function clearStudentSessionsCache(studentId) {
   sessionsResponseCache.delete(`${studentId}:false`);
 }
 
+async function canShowParentUpcomingSessions(studentId) {
+  const [eligibility, balance] = await Promise.all([
+    pool.query(`
+      SELECT
+        (
+          EXISTS (
+            SELECT 1
+            FROM payment_history ph
+            WHERE ph.student_id = st.id
+              AND COALESCE(ph.amount, 0) > 0
+              AND LOWER(TRIM(COALESCE(ph.payment_status, 'paid'))) IN ('paid', 'completed')
+          )
+          OR EXISTS (
+            SELECT 1
+            FROM payment_renewals pr
+            WHERE pr.student_id = st.id
+              AND COALESCE(pr.amount, 0) > 0
+              AND LOWER(TRIM(COALESCE(pr.status, 'paid'))) IN ('paid', 'completed')
+          )
+        ) AS has_paid_account,
+        (
+          EXISTS (
+            SELECT 1
+            FROM sessions ps
+            WHERE ps.student_id = st.id
+              AND ps.session_type = 'Private'
+              AND (ps.session_date + ps.session_time) >= (NOW() AT TIME ZONE 'UTC')
+              AND ps.status IN ('Pending', 'Scheduled')
+          )
+          OR EXISTS (
+            SELECT 1
+            FROM sessions gs
+            INNER JOIN session_attendance ga
+              ON ga.session_id = gs.id
+             AND ga.student_id = st.id
+            WHERE gs.session_type = 'Group'
+              AND (gs.session_date + gs.session_time) >= (NOW() AT TIME ZONE 'UTC')
+              AND gs.status IN ('Pending', 'Scheduled')
+              AND COALESCE(ga.attendance, 'Pending') = 'Pending'
+          )
+        ) AS has_pending_class
+      FROM students st
+      WHERE st.id = $1 AND st.is_active = true
+    `, [studentId]),
+    getStudentSessionBalance(studentId)
+  ]);
+  const row = eligibility.rows[0];
+  if (!row?.has_paid_account || !row.has_pending_class) return false;
+
+  return Number(balance?.paid_remaining_sessions) > 0
+    || Number(balance?.scheduled_makeup_credits) > 0;
+}
+
+function restrictParentSessionsWithoutUpcomingAccess(sessions, hasUpcomingAccess) {
+  if (hasUpcomingAccess) return sessions;
+
+  const today = new Date().toISOString().slice(0, 10);
+  return sessions
+    .filter(session => {
+      const sessionDate = session.session_date instanceof Date
+        ? session.session_date.toISOString().slice(0, 10)
+        : String(session.session_date || '').slice(0, 10);
+      const status = String(session.status || '').trim().toLowerCase();
+      return !(sessionDate >= today && ['pending', 'scheduled'].includes(status));
+    })
+    .map(session => ({
+      ...session,
+      class_link: null,
+      zoom_link: null,
+      meet_link: null
+    }));
+}
+
 function shouldCountSessionForStudent(session) {
   const status = String(session?.status || '').trim().toLowerCase();
   const studentAttendance = String(session?.student_attendance || '').trim().toLowerCase();
@@ -14427,15 +14502,19 @@ app.get('/api/sessions/:studentId', async (req, res) => {
     return res.status(403).json({ error: 'Access denied' });
   }
 
-  // Serve from server-side cache if fresh (avoids DB hit on rapid reloads / cold starts)
   const cacheKey = `${id}:${lightMode}`;
-  const cached = sessionsResponseCache.get(cacheKey);
-  if (cached && (Date.now() - cached.ts) < SESSIONS_CACHE_TTL_MS) {
-    res.set('X-Cache', 'HIT');
-    return res.json(cached.data);
-  }
+  let canShowUpcoming = false;
 
   try {
+    canShowUpcoming = await canShowParentUpcomingSessions(id);
+
+    // Re-check access before serving cached data so stale balances cannot expose class links.
+    const cached = sessionsResponseCache.get(cacheKey);
+    if (cached && (Date.now() - cached.ts) < SESSIONS_CACHE_TTL_MS) {
+      res.set('X-Cache', 'HIT');
+      return res.json(restrictParentSessionsWithoutUpcomingAccess(cached.data, canShowUpcoming));
+    }
+
     // Fire private sessions query and student lookup in parallel (both independent)
     const privateQuery = lightMode
       ? executeQuery(`
@@ -14622,7 +14701,7 @@ app.get('/api/sessions/:studentId', async (req, res) => {
     const responseData = lightMode ? allSessions : fixedSessions;
     // Cache this response so the next request within 3 min is instant
     sessionsResponseCache.set(cacheKey, { data: responseData, ts: Date.now() });
-    res.json(responseData);
+    res.json(restrictParentSessionsWithoutUpcomingAccess(responseData, canShowUpcoming));
   } catch (err) {
     console.error('Error fetching sessions:', err);
     // If DB failed but we have stale cache, serve it rather than an error
@@ -14630,7 +14709,7 @@ app.get('/api/sessions/:studentId', async (req, res) => {
     if (staleCached) {
       console.log(`⚡ Serving stale sessions cache for student ${id} due to DB error`);
       res.set('X-Cache', 'STALE');
-      return res.json(staleCached.data);
+      return res.json(restrictParentSessionsWithoutUpcomingAccess(staleCached.data, canShowUpcoming));
     }
     res.status(500).json({ error: err.message });
   }
@@ -17722,6 +17801,39 @@ app.get('/api/students/:studentId/makeup-history', async (req, res) => {
   }
 });
 
+app.get('/api/students/:studentId/no-show-history', async (req, res) => {
+  const id = req.adminStudentId || req.params.studentId;
+  try {
+    const student = await pool.query(
+      `SELECT COALESCE(NULLIF(parent_timezone, ''), NULLIF(timezone, ''), 'Asia/Kolkata') AS parent_timezone FROM students WHERE id = $1`,
+      [id]
+    );
+    const timezone = normalizeTimezone(student.rows[0]?.parent_timezone || 'Asia/Kolkata');
+    const result = await pool.query(`
+      SELECT s.id, s.session_type, s.session_date, s.session_time,
+             COALESCE(sa.attendance, s.status) AS no_show_status,
+             g.group_name,
+             EXISTS (
+               SELECT 1 FROM makeup_classes mc
+               WHERE mc.student_id = $1 AND mc.original_session_id = s.id
+             ) AS makeup_credit_added
+      FROM sessions s
+      LEFT JOIN session_attendance sa ON sa.session_id = s.id AND sa.student_id = $1
+      LEFT JOIN groups g ON g.id = s.group_id
+      WHERE (s.student_id = $1 AND LOWER(COALESCE(s.status, '')) IN ('missed', 'unexcused'))
+         OR (s.session_type = 'Group' AND sa.student_id = $1 AND LOWER(COALESCE(sa.attendance, '')) IN ('absent', 'unexcused'))
+      ORDER BY s.session_date DESC, s.session_time DESC, s.id DESC
+      LIMIT 200
+    `, [id]);
+    res.json(result.rows.map(row => {
+      const local = formatUTCToLocal(row.session_date, row.session_time || '00:00:00', timezone);
+      return { ...row, local_date: local.date, local_time: local.time };
+    }));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/api/students/:studentId/activity-logs', async (req, res) => {
   const id = req.adminStudentId || req.params.studentId;
   try {
@@ -17862,12 +17974,6 @@ app.get('/api/students/:studentId/activity-logs', async (req, res) => {
     const result = logs.slice(0, 500);
 
     const currentStudent = studentResult.rows[0] || {};
-    const today = new Date().toISOString().slice(0, 10);
-    const bookedSessions = sessions.rows.filter(session =>
-      String(session.session_date || '').slice(0, 10) >= today &&
-      ['pending', 'scheduled'].includes(String(session.status || '').toLowerCase()) &&
-      !['cancelled', 'cancelled by parent', 'excused', 'unexcused', 'absent', 'missed'].includes(String(session.attendance || '').toLowerCase())
-    ).length;
     res.json({
       logs: result,
       windowDays: null,
@@ -17877,8 +17983,8 @@ app.get('/api/students/:studentId/activity-logs', async (req, res) => {
         total: parseInt(currentStudent.total_sessions, 10) || 0,
         completed: parseInt(balanceSnapshot?.completed_sessions ?? currentStudent.completed_sessions, 10) || 0,
         remaining: parseInt(balanceSnapshot?.remaining_sessions ?? currentStudent.remaining_sessions, 10) || 0,
-        makeupAvailable: credits.rows.filter(row => String(row.status || '').toLowerCase() === 'available').length,
-        booked: bookedSessions
+        noShows: parseInt(balanceSnapshot?.no_show_sessions, 10) || 0,
+        makeupAvailable: credits.rows.filter(row => String(row.status || '').toLowerCase() === 'available').length
       }
     });
   } catch (err) {
@@ -20039,6 +20145,24 @@ app.get('/api/groups/:id/full', async (req, res) => {
 app.post('/api/sessions/:sessionId/feedback', async (req, res) => {
   const { student_id, rating, feedback_text } = req.body;
   try {
+    const attendance = await pool.query(`
+      SELECT s.session_type, s.status, sa.attendance
+      FROM sessions s
+      LEFT JOIN session_attendance sa
+        ON sa.session_id = s.id AND sa.student_id = $2
+      WHERE s.id = $1 AND (
+        (s.session_type = 'Private' AND s.student_id = $2)
+        OR (s.session_type = 'Group' AND sa.student_id IS NOT NULL)
+      )
+    `, [req.params.sessionId, student_id]);
+    const attendedSession = attendance.rows[0];
+    const attended = attendedSession && (attendedSession.session_type === 'Group'
+      ? String(attendedSession.attendance || '').trim().toLowerCase() === 'present'
+      : attendedSession.status === 'Completed');
+    if (!attended) {
+      return res.status(403).json({ error: 'Feedback can only be submitted for a class marked as attended.' });
+    }
+
     // Check if feedback already exists
     const existing = await pool.query(
       'SELECT id FROM class_feedback WHERE session_id = $1 AND student_id = $2',

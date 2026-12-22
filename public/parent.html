@@ -1127,6 +1127,11 @@
           <div id="makeupCreditsHistory">
             <p style="text-align: center; color: #718096;">Loading history...</p>
           </div>
+          <h3 style="margin:24px 0 10px;color:#9b2c2c;">No-show history</h3>
+          <p style="margin:0 0 12px;color:#718096;font-size:.88rem;">See the class date and whether a makeup credit was added.</p>
+          <div id="noShowHistory">
+            <p style="text-align: center; color: #718096;">Loading no-show history...</p>
+          </div>
         </div>
       </div>
 
@@ -3213,7 +3218,7 @@ setTimeout(() => {
       document.getElementById('displayTotal').textContent = currentStudent.total_sessions;
       document.getElementById('displayCompleted').textContent = currentStudent.completed_sessions || 0;
       document.getElementById('displayRemaining').textContent = currentStudent.remaining_sessions || 0;
-      document.getElementById('displayNoShow').textContent = currentStudent.missed_sessions || 0;
+      document.getElementById('displayNoShow').textContent = currentStudent.no_show_sessions ?? currentStudent.missed_sessions ?? 0;
 
       if (allMyStudents && allMyStudents.length > 1) {
         document.getElementById('currentChildBadge').style.display = 'inline-block';
@@ -5519,6 +5524,27 @@ setTimeout(() => {
         if (String(currentStudent?.id) !== String(studentId)) return;
         const history = payload;
 
+        const noShowContainer = document.getElementById('noShowHistory');
+        if (noShowContainer) {
+          try {
+            const noShowRes = await fetch('/api/students/' + encodeURIComponent(studentId) + '/no-show-history', { headers: authHeaders(), signal: controller.signal });
+            const noShowRows = await noShowRes.json().catch(() => []);
+            if (!noShowRes.ok) throw new Error(noShowRows.error || 'Could not load no-show history.');
+            noShowContainer.innerHTML = Array.isArray(noShowRows) && noShowRows.length
+              ? noShowRows.map(row => {
+                  const creditAdded = row.makeup_credit_added === true || row.makeup_credit_added === 'true';
+                  const classLabel = row.session_type === 'Group' && row.group_name ? `${row.group_name} group class` : `${row.session_type || 'Class'} class`;
+                  return `<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;background:#fff5f5;border-left:4px solid #c53030;padding:12px 14px;border-radius:8px;margin-bottom:8px;">
+                    <div><strong style="color:#9b2c2c;">No-show</strong><div style="margin-top:4px;color:#4a5568;">${escapeHtml(classLabel)} · ${escapeHtml(row.local_date || 'Date unavailable')}${row.session_time ? ` at ${escapeHtml(row.local_time || '')}` : ''}</div></div>
+                    <span style="align-self:center;font-size:.82rem;font-weight:600;color:${creditAdded ? '#276749' : '#9b2c2c'};">${creditAdded ? 'Makeup credit added' : 'No makeup credit given'}</span>
+                  </div>`;
+                }).join('')
+              : '<div style="padding:12px;background:#f7fafc;border-radius:8px;color:#718096;">No no-show classes recorded.</div>';
+          } catch (noShowError) {
+            noShowContainer.innerHTML = `<div style="color:#718096;">No-show details could not be loaded. ${escapeHtml(noShowError.message || '')}</div>`;
+          }
+        }
+
         const normalizeStatus = (value) => String(value || '').trim().toLowerCase();
         const availableCredits = history.filter(c => normalizeStatus(c.status) === 'available').length;
         const scheduledCredits = history.filter(c => normalizeStatus(c.status) === 'scheduled').length;
@@ -5791,6 +5817,10 @@ setTimeout(() => {
         const upcoming = sessions.filter(s => {
           if (!s.session_date) return false;
           if (s.session_date < today) return false;
+          const status = String(s.status || '').trim().toLowerCase();
+          if (!['pending', 'scheduled'].includes(status)) return false;
+          if (String(s.source_type || '').toLowerCase() === 'group'
+              && String(s.student_attendance || 'pending').trim().toLowerCase() !== 'pending') return false;
           if (isSessionCancelledForStudent(s)) return false;
           return true;
         }).sort((a, b) => {
@@ -5819,7 +5849,7 @@ setTimeout(() => {
           const dateStr = s.session_date.includes('T') ? s.session_date.split('T')[0] : s.session_date;
           const d = new Date(dateStr + 'T00:00:00');
           const dayName = d.toLocaleDateString('en-US', { weekday: 'long' });
-          const ClassLink = s.Class_link || 'https://us04web.zoom.us/j/7288533155?pwd=Nng5N2l0aU12L0FQK245c0VVVHJBUT09';
+          const ClassLink = s.class_link || s.Class_link;
 
           // Get class duration in minutes from session (default 40 mins if not specified)
           const classDurationMins = parseDurationMinutes(s.duration);
@@ -5832,7 +5862,9 @@ setTimeout(() => {
           // Can join from 5 mins before until class duration after start (e.g., 40 mins for 40 min class)
           const canJoin = diffMinutes <= 5 && diffMinutes >= -(classDurationMins);
 
-          const ClassButton = canJoin
+          const ClassButton = !ClassLink
+  ? `<button class="btn-Class" style="background: #a0aec0; cursor: not-allowed;" disabled> Link unavailable</button>`
+  : canJoin
   ? `<a href="${ClassLink}" target="_blank" class="btn-Class"> Join Class</a>`
   : `<button onclick="alert('You can join from 5 minutes before class starts until the end of class (${classDurationMins} minutes). Please wait until then.')" class="btn-Class" style="background: #a0aec0; cursor: not-allowed;"> Join Class</button>`;
 
@@ -6207,7 +6239,10 @@ setTimeout(() => {
           let feedbackBtn = '-';
           const wasAbsent = (s.source_type === 'Group' && s.student_attendance && ['absent', 'excused', 'unexcused'].includes(s.student_attendance.toLowerCase())) ||
                            s.status === 'Missed' || s.status === 'Absent' || s.status === 'Cancelled';
-          if (s.status === 'Completed' && !wasAbsent) {
+          const attendedForFeedback = s.source_type === 'Group'
+            ? String(s.student_attendance || '').trim().toLowerCase() === 'present'
+            : s.status === 'Completed';
+          if (attendedForFeedback && !wasAbsent) {
             if (s.has_feedback) {
               feedbackBtn = `<span style="color:#38a169;"> Given</span>`;
             } else {
@@ -6851,9 +6886,9 @@ setTimeout(() => {
         const items = [
           ['Total sessions', summary.total ?? currentStudent?.total_sessions ?? 0, '#edf2f7', '#2d3748'],
           ['Sessions left', summary.remaining ?? currentStudent?.remaining_sessions ?? 0, '#feebc8', '#9c4221'],
-          ['Booked ahead', summary.booked ?? 0, '#e9d8fd', '#553c9a'],
           ['Completed', summary.completed ?? currentStudent?.completed_sessions ?? 0, '#c6f6d5', '#276749'],
-          ['Makeup credits', summary.makeupAvailable ?? currentStudent?.available_makeup_credits ?? 0, '#fed7e2', '#97266d']
+          ['Makeup credits', summary.makeupAvailable ?? currentStudent?.available_makeup_credits ?? 0, '#fed7e2', '#97266d'],
+          ['No-shows', summary.noShows ?? currentStudent?.no_show_sessions ?? 0, '#fed7d7', '#9b2c2c']
         ];
         if (summaryEl) summaryEl.innerHTML = items.map(([label, value, bg, fg]) => `<div style="background:${bg};color:${fg};padding:10px;border-radius:8px;text-align:center"><strong style="display:block;font-size:1.2rem">${escapeHtml(value)}</strong><span style="font-size:.76rem">${label}</span></div>`).join('');
         renderActivityLogEntries();
@@ -7026,16 +7061,13 @@ setTimeout(() => {
         // Rebuild serial numbers so getSerial works correctly
         buildSerialNumbers(sessions);
 
-        // Find ALL completed sessions without feedback (exclude absent/missed students)
+        // Group session status is shared by the batch; only this student's
+        // explicit Present attendance makes the session rateable.
         const unratedSessions = sessions.filter(s => {
-          // Must be completed
-          if (s.status !== 'Completed') return false;
-          // Skip if already has feedback
-          if (s.has_feedback === true) return false;
-          // For group sessions, check student_attendance - skip if absent
-          if (s.source_type === 'Group' && s.student_attendance && ['absent', 'excused', 'unexcused'].includes(s.student_attendance.toLowerCase())) return false;
-          // For private sessions, status would be 'Missed' not 'Completed' if absent, but double check
-          if (s.status === 'Missed' || s.status === 'Absent' || s.status === 'Cancelled') return false;
+          const attended = s.source_type === 'Group'
+            ? String(s.student_attendance || '').trim().toLowerCase() === 'present'
+            : s.status === 'Completed';
+          if (!attended || s.has_feedback === true) return false;
           return true;
         });
 
