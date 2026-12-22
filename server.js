@@ -5959,6 +5959,7 @@ async function getStudentSessionBalance(studentId, db = pool) {
         WHERE sess.student_id = s.id
           AND sess.session_type = 'Private'
           AND sess.status IN ('Pending', 'Scheduled')
+          AND sess.session_date >= CURRENT_DATE
           AND NOT EXISTS (
             SELECT 1
             FROM makeup_classes mc
@@ -5973,6 +5974,7 @@ async function getStudentSessionBalance(studentId, db = pool) {
         WHERE sa.student_id = s.id
           AND gs.session_type = 'Group'
           AND gs.status IN ('Pending', 'Scheduled')
+          AND gs.session_date >= CURRENT_DATE
           AND COALESCE(sa.attendance, 'Pending') = 'Pending'
           AND NOT EXISTS (
             SELECT 1
