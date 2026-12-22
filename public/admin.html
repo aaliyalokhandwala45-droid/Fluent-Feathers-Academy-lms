@@ -8231,6 +8231,8 @@ if (dueEl) {
               }
             } catch (_) {}
           }
+          pastSessionsLoadedAt = 0;
+          loadPastSessions(false);
           const emoji = status === 'Pending' ? '↩' : status === 'Present' ? '✅' : status === 'Excused' ? '⚠️' : '❌';
           const extraMsg = status === 'Excused' ? ' (makeup credit granted)' : status === 'Unexcused' ? ' (no makeup credit)' : status === 'Pending' ? ' (joining restored)' : '';
           alert(status === 'Pending' ? `${emoji} ${studentName} attendance reversed${extraMsg}` : `${emoji} ${studentName} marked as ${status}${extraMsg}`);

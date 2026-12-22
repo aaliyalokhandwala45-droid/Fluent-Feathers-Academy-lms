@@ -15801,6 +15801,7 @@ app.post('/api/sessions/:sessionId/group-attendance', async (req, res) => {
     const nextSessionStatus = hasPendingAttendance ? 'Pending' : 'Completed';
     await client.query('UPDATE sessions SET status = $1 WHERE id = $2', [nextSessionStatus, sessionId]);
     await client.query('COMMIT');
+    clearAdminDashboardCache();
 
     if (Array.isArray(attendanceData)) {
       for (const record of attendanceData) {
