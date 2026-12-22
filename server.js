@@ -12090,6 +12090,14 @@ app.get('/api/calendar/sessions', async (req, res) => {
       WHERE s.group_id IS NOT NULL
         AND s.session_date >= $1 AND s.session_date <= $2
         AND COALESCE(s.status, 'Scheduled') NOT IN ('Cancelled', 'Cancelled by Parent')
+        AND EXISTS (
+          SELECT 1
+          FROM session_attendance sa
+          JOIN students st ON st.id = sa.student_id
+          WHERE sa.session_id = s.id
+            AND st.is_active = true
+            AND COALESCE(sa.attendance, 'Pending') NOT IN ('Cancelled', 'Cancelled by Parent', 'Excused', 'Unexcused', 'Absent', 'Missed')
+        )
       ORDER BY s.session_date, s.session_time
     `, [start, end]);
 
@@ -12159,6 +12167,14 @@ app.get('/api/dashboard/upcoming-classes', async (req, res) => {
         JOIN groups g ON s.group_id = g.id
         WHERE s.status IN ('Pending', 'Scheduled') AND s.session_type = 'Group'
           AND s.session_date >= CURRENT_DATE - INTERVAL '1 day'
+          AND EXISTS (
+            SELECT 1
+            FROM session_attendance sa
+            JOIN students st ON st.id = sa.student_id
+            WHERE sa.session_id = s.id
+              AND st.is_active = true
+              AND COALESCE(sa.attendance, 'Pending') NOT IN ('Cancelled', 'Cancelled by Parent', 'Excused', 'Unexcused', 'Absent', 'Missed')
+          )
         ORDER BY s.session_date ASC, s.session_time ASC
       `, [DEFAULT_CLASS]),
       executeQuery(`
@@ -13915,41 +13931,18 @@ app.post('/api/groups/:groupId/set-timings', async (req, res) => {
   const client = await pool.connect();
   try {
     const groupId = req.params.groupId;
-    const { startDate, numWeeks, time1, time2, selectedDays } = req.body;
-    const weeks = Number(numWeeks);
-    const startDateValue = String(startDate || '').slice(0, 10);
-    const start = new Date(`${startDateValue}T00:00:00.000Z`);
+    const { selectedDays } = req.body;
     const isValidTime = value => /^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(String(value || ''));
     const validDays = Array.isArray(selectedDays)
       && selectedDays.length > 0
       && selectedDays.every(dayInfo => {
         if (!dayInfo) return false;
-        const hasDayTime = dayInfo.time !== undefined && dayInfo.time !== null && String(dayInfo.time) !== '';
-        const hasValidTime = hasDayTime
-          ? isValidTime(dayInfo.time)
-          : [1, 2].includes(Number(dayInfo.timeSlot));
         return Number.isInteger(Number(dayInfo.day))
           && Number(dayInfo.day) >= 0
           && Number(dayInfo.day) <= 6
-          && hasValidTime;
+          && isValidTime(dayInfo.time);
       })
       && new Set(selectedDays.map(dayInfo => Number(dayInfo.day))).size === selectedDays.length;
-    const usesTimeOption1 = Array.isArray(selectedDays)
-      && selectedDays.some(dayInfo => dayInfo && !dayInfo.time && Number(dayInfo.timeSlot) === 1);
-    const usesTimeOption2 = Array.isArray(selectedDays)
-      && selectedDays.some(dayInfo => dayInfo && !dayInfo.time && Number(dayInfo.timeSlot) === 2);
-
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDateValue)
-      || Number.isNaN(start.getTime())
-      || start.toISOString().slice(0, 10) !== startDateValue) {
-      return res.status(400).json({ error: 'Enter a valid start date.' });
-    }
-    if (!Number.isInteger(weeks) || weeks < 1 || weeks > 52) {
-      return res.status(400).json({ error: 'Number of weeks must be between 1 and 52.' });
-    }
-    if ((usesTimeOption1 && !isValidTime(time1)) || (usesTimeOption2 && !isValidTime(time2))) {
-      return res.status(400).json({ error: 'Enter a valid class time.' });
-    }
     if (!validDays) {
       return res.status(400).json({ error: 'Select at least one valid weekday and assign a valid class time to each day.' });
     }
@@ -13968,165 +13961,50 @@ app.post('/api/groups/:groupId/set-timings', async (req, res) => {
       return res.status(400).json({ error: 'Enter a valid batch timezone.' });
     }
     const duration = req.body.duration || group.duration || null;
-
-    const oldPendingSessions = (await client.query(`
-      SELECT s.id, s.session_date, s.session_time
-      FROM sessions s
-      WHERE s.group_id = $1
-        AND s.session_type = 'Group'
-        AND COALESCE(s.status, 'Pending') = 'Pending'
-        AND s.session_date >= CURRENT_DATE
-        AND NOT EXISTS (
-          SELECT 1
-          FROM session_attendance sa
-          WHERE sa.session_id = s.id
-            AND LOWER(COALESCE(sa.attendance, 'Pending')) IN ('present', 'excused', 'unexcused', 'absent', 'missed')
-        )
-      ORDER BY s.session_date, s.session_time
-    `, [groupId])).rows;
-    const affectedStudentIds = new Set();
-    if (oldPendingSessions.length > 0) {
-      const oldSessionIds = oldPendingSessions.map(session => session.id);
-      const oldAttendance = await client.query(
-        'SELECT DISTINCT student_id FROM session_attendance WHERE session_id = ANY($1::int[])',
-        [oldSessionIds]
-      );
-      oldAttendance.rows.forEach(row => affectedStudentIds.add(String(row.student_id)));
-    }
-    const oldPendingSessionIds = new Set(oldPendingSessions.map(session => String(session.id)));
-    const oldPendingBySlot = new Map(oldPendingSessions.map(session => [
-      getSessionSlotKey(session.session_date, session.session_time),
-      session
-    ]));
-    const retainedPendingSessionIds = new Set();
-    const existingGroupSessions = (await client.query(`
-      SELECT id, session_date, session_time
-      FROM sessions
-      WHERE group_id = $1
-        AND session_type = 'Group'
-        AND COALESCE(status, 'Pending') NOT IN ('Cancelled', 'Cancelled by Parent')
-      ORDER BY id
-    `, [groupId])).rows;
-    const existingGroupSessionMap = new Map(existingGroupSessions.map(session => [
-      getSessionSlotKey(session.session_date, session.session_time),
-      session
-    ]));
-
-    const enrolledStudents = (await client.query(
-      'SELECT id FROM students WHERE group_id = $1 AND is_active = true ORDER BY id',
-      [groupId]
-    )).rows;
-    enrolledStudents.forEach(student => affectedStudentIds.add(String(student.id)));
-
-    if ((req.body.timezone && req.body.timezone !== group.timezone)
-      || (req.body.duration && req.body.duration !== group.duration)) {
-      await client.query(
-        'UPDATE groups SET timezone = $1, duration = $2 WHERE id = $3',
-        [timezone, duration, groupId]
-      );
-    }
-
+    await client.query('UPDATE groups SET timezone = $1, duration = $2 WHERE id = $3', [timezone, duration, groupId]);
     await client.query('DELETE FROM group_timings WHERE group_id = $1', [groupId]);
 
-    const nextSessionNumberResult = await client.query(
-      'SELECT COALESCE(MAX(session_number), 0) AS max_number FROM sessions WHERE group_id = $1',
+    const localDateParts = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).formatToParts(new Date());
+    const localDateValues = Object.fromEntries(localDateParts.map(part => [part.type, part.value]));
+    const localToday = new Date(Date.UTC(
+      Number(localDateValues.year),
+      Number(localDateValues.month) - 1,
+      Number(localDateValues.day)
+    ));
+    for (const dayInfo of selectedDays) {
+      const day = Number(dayInfo.day);
+      const nextDate = new Date(localToday);
+      nextDate.setUTCDate(localToday.getUTCDate() + ((day - localToday.getUTCDay() + 7) % 7));
+      await client.query(`
+        INSERT INTO group_timings (group_id, session_date, session_time, day_of_week)
+        VALUES ($1, $2, $3, $4)
+      `, [
+        groupId,
+        nextDate.toISOString().slice(0, 10),
+        String(dayInfo.time),
+        day
+      ]);
+    }
+
+    const enrolledStudents = (await client.query(
+      'SELECT id FROM students WHERE group_id = $1 AND is_active = true',
       [groupId]
-    );
-    let nextSessionNumber = Number(nextSessionNumberResult.rows[0].max_number) + 1;
-    let scheduledSlots = 0;
-    let sessionsCreated = 0;
-
-    for (let week = 0; week < weeks; week++) {
-      for (const dayInfo of selectedDays) {
-        const classDate = new Date(start);
-        const daysUntilSelectedDay = (Number(dayInfo.day) - start.getUTCDay() + 7) % 7;
-        classDate.setUTCDate(start.getUTCDate() + week * 7 + daysUntilSelectedDay);
-        const localDate = classDate.toISOString().slice(0, 10);
-        const hasDayTime = dayInfo.time !== undefined && dayInfo.time !== null && String(dayInfo.time) !== '';
-        const time = hasDayTime
-          ? String(dayInfo.time)
-          : Number(dayInfo.timeSlot) === 2 ? time2 : time1;
-
-        await client.query(`
-          INSERT INTO group_timings (group_id, session_date, session_time, day_of_week)
-          VALUES ($1, $2, $3, $4)
-        `, [groupId, localDate, time, Number(dayInfo.day)]);
-
-        const utc = istToUTC(localDate, time, timezone);
-        const utcSlotKey = getSessionSlotKey(utc.date, utc.time);
-        const pendingAtSlot = oldPendingBySlot.get(utcSlotKey);
-        const existingAtSlot = existingGroupSessionMap.get(utcSlotKey);
-
-        let sessionId;
-        if (existingAtSlot && !oldPendingSessionIds.has(String(existingAtSlot.id))) {
-          sessionId = existingAtSlot.id;
-        } else if (pendingAtSlot && !retainedPendingSessionIds.has(String(pendingAtSlot.id))) {
-          sessionId = pendingAtSlot.id;
-          retainedPendingSessionIds.add(String(pendingAtSlot.id));
-          await client.query(
-            'UPDATE sessions SET duration = COALESCE($1, duration) WHERE id = $2',
-            [duration, sessionId]
-          );
-        } else {
-          const reusablePending = oldPendingSessions.find(session =>
-            !retainedPendingSessionIds.has(String(session.id))
-          );
-          if (reusablePending) {
-            sessionId = reusablePending.id;
-            retainedPendingSessionIds.add(String(reusablePending.id));
-            await client.query(`
-              UPDATE sessions
-              SET session_date = $1::date, session_time = $2::time, duration = COALESCE($3, duration)
-              WHERE id = $4
-            `, [utc.date, utc.time, duration, sessionId]);
-            await client.query(
-              'UPDATE materials SET session_date = $1::date WHERE session_id = $2',
-              [localDate, sessionId]
-            );
-            await client.query(`
-              UPDATE makeup_classes
-              SET scheduled_date = $1::date, scheduled_time = $2::time
-              WHERE scheduled_session_id = $3
-            `, [localDate, time, sessionId]);
-          } else {
-            const createdSession = await client.query(`
-              INSERT INTO sessions (group_id, session_type, session_number, session_date, session_time, class_link, status, duration)
-              VALUES ($1, 'Group', $2, $3::date, $4::time, $5, 'Pending', $6)
-              RETURNING id
-            `, [groupId, nextSessionNumber++, utc.date, utc.time, DEFAULT_CLASS, duration]);
-            sessionId = createdSession.rows[0].id;
-            sessionsCreated++;
-          }
-        }
-
-        for (const student of enrolledStudents) {
-          await client.query(`
-            INSERT INTO session_attendance (session_id, student_id, attendance)
-            VALUES ($1, $2, 'Pending')
-            ON CONFLICT (session_id, student_id) DO NOTHING
-          `, [sessionId, student.id]);
-        }
-        scheduledSlots++;
-      }
-    }
-
-    const unusedPendingSessions = oldPendingSessions.filter(session =>
-      !retainedPendingSessionIds.has(String(session.id))
-    );
-    for (const session of unusedPendingSessions) {
-      await deleteSessionRecord(client, session.id);
-    }
-
+    )).rows;
     await client.query('COMMIT');
-    affectedStudentIds.forEach(studentId => clearStudentSessionsCache(studentId));
+    enrolledStudents.forEach(student => clearStudentSessionsCache(student.id));
     clearAdminDashboardCache();
     res.json({
       success: true,
-      scheduledSlots,
-      sessionsCreated,
-      replacedPendingSessions: oldPendingSessions.length,
-      studentsScheduled: enrolledStudents.length,
-      message: `Scheduled ${scheduledSlots} batch slots over ${weeks} weeks for ${enrolledStudents.length} active student${enrolledStudents.length === 1 ? '' : 's'}.`
+      scheduleDaysSaved: selectedDays.length,
+      scheduledSlots: 0,
+      sessionsCreated: 0,
+      studentsScheduled: 0,
+      message: `Saved the recurring batch schedule for ${selectedDays.length} day${selectedDays.length === 1 ? '' : 's'}. No classes were created; only booked classes appear in student portals.`
     });
   } catch (err) {
     await client.query('ROLLBACK');
@@ -14173,14 +14051,13 @@ app.get('/api/groups/:groupId/matching-private-sessions', async (req, res) => {
     `, [req.params.groupId])).rows;
 
     const groupTimings = (await pool.query(`
-      SELECT session_date, session_time
+      SELECT session_date, session_time, day_of_week
       FROM group_timings
       WHERE group_id = $1
     `, [req.params.groupId])).rows;
-    const groupTimingKeys = new Set(groupTimings.map(timing => {
-      const utc = istToUTC(timing.session_date, timing.session_time, group.timezone || 'Asia/Kolkata');
-      return getSessionSlotKey(utc.date, utc.time);
-    }));
+    const groupTimingKeys = new Set(groupTimings.map(timing =>
+      getGroupTimingPatternKey(timing.day_of_week, timing.session_time, timing.session_date)
+    ));
 
     const groupSessions = (await pool.query(`
       SELECT session_date, session_time, id, status
@@ -14202,7 +14079,9 @@ app.get('/api/groups/:groupId/matching-private-sessions', async (req, res) => {
           students: [],
           existing_group_session_id: groupSessionMap.get(key)?.id || null,
           existing_group_session_status: groupSessionMap.get(key)?.status || null,
-          matches_group_timing: groupTimingKeys.has(key)
+          matches_group_timing: groupTimingKeys.has(
+            getSessionGroupTimingPatternKey(row.session_date, row.session_time)
+          )
         });
       }
       grouped.get(key).students.push({
@@ -14237,75 +14116,103 @@ app.post('/api/groups/:groupId/enroll-students', async (req, res) => {
     const group = (await client.query('SELECT * FROM groups WHERE id = $1', [groupId])).rows[0];
     if (!group) return res.status(404).json({ error: 'Group not found' });
 
-    // Get all active students in this group
     const students = (await client.query('SELECT id, name FROM students WHERE group_id = $1 AND is_active = true', [groupId])).rows;
     if (students.length === 0) return res.json({ success: true, message: 'No active students in this group', enrolled: 0 });
 
     const studentIds = students.map(s => s.id);
+    const groupTimings = (await client.query(
+      'SELECT session_date, session_time, day_of_week FROM group_timings WHERE group_id = $1',
+      [groupId]
+    )).rows;
+    const groupTimingKeys = new Set(groupTimings.map(timing =>
+      getGroupTimingPatternKey(timing.day_of_week, timing.session_time, timing.session_date)
+    ));
+    if (groupTimingKeys.size === 0) {
+      return res.json({ success: true, message: 'No recurring batch days are configured', enrolled: 0 });
+    }
 
     await client.query('BEGIN');
+    const privateSessions = (await client.query(`
+      SELECT s.*
+      FROM sessions s
+      WHERE s.student_id = ANY($1::int[])
+        AND s.session_type = 'Private'
+        AND s.group_id IS NULL
+        AND s.status IN ('Pending', 'Scheduled')
+      ORDER BY s.session_date, s.session_time, s.id
+      FOR UPDATE
+    `, [studentIds])).rows;
+    const matchingSlots = new Map();
+    for (const session of privateSessions) {
+      const patternKey = getSessionGroupTimingPatternKey(
+        session.session_date,
+        session.session_time
+      );
+      if (!groupTimingKeys.has(patternKey)) continue;
+      const slotKey = getSessionSlotKey(session.session_date, session.session_time);
+      if (!matchingSlots.has(slotKey)) matchingSlots.set(slotKey, []);
+      matchingSlots.get(slotKey).push(session);
+    }
 
-    // Get current max session_number for this group
-    const countResult = (await client.query('SELECT COUNT(*) as count FROM sessions WHERE group_id = $1', [groupId])).rows[0];
-    let sessionNumber = parseInt(countResult.count) + 1;
-
+    const countResult = (await client.query(
+      'SELECT COALESCE(MAX(session_number), 0) AS max_number FROM sessions WHERE group_id = $1',
+      [groupId]
+    )).rows[0];
+    let sessionNumber = Number(countResult.max_number) + 1;
     let enrolled = 0;
+    const affectedStudents = new Set();
 
-    // Find individual sessions that match group timings
-    const groupTimings = (await client.query('SELECT * FROM group_timings WHERE group_id = $1 ORDER BY session_date, session_time', [groupId])).rows;
+    for (const sessions of matchingSlots.values()) {
+      const firstSession = sessions[0];
+      let groupSession = (await client.query(`
+        SELECT id
+        FROM sessions
+        WHERE group_id = $1
+          AND session_date = $2
+          AND session_time = $3
+          AND session_type = 'Group'
+          AND COALESCE(status, 'Pending') NOT IN ('Cancelled', 'Cancelled by Parent')
+        LIMIT 1
+      `, [groupId, firstSession.session_date, firstSession.session_time])).rows[0];
 
-    for (const timing of groupTimings) {
-      // Check if there's already a group session for this timing
-      const existingGroupSession = (await client.query(`
-        SELECT id FROM sessions
-        WHERE group_id = $1 AND session_date = $2 AND session_time = $3 AND session_type = 'Group'
-      `, [groupId, timing.session_date, timing.session_time])).rows[0];
-
-      if (existingGroupSession) continue; // Already exists
-
-      // Find individual sessions at this time for group students
-      const individualSessions = (await client.query(`
-        SELECT s.*, sa.student_id
-        FROM sessions s
-        INNER JOIN session_attendance sa ON sa.session_id = s.id
-        WHERE s.session_date = $1 AND s.session_time = $2
-          AND sa.student_id = ANY($3)
-          AND s.session_type = 'Private'
-          AND s.status IN ('Pending', 'Scheduled')
-      `, [timing.session_date, timing.session_time, studentIds])).rows;
-
-      if (individualSessions.length === 0) continue; // No individual sessions to convert
-
-      // Create group session
-      const groupSession = (await client.query(`
-        INSERT INTO sessions (group_id, session_type, session_number, session_date, session_time, class_link, status, duration)
-        VALUES ($1, 'Group', $2, $3, $4, $5, 'Pending', $6)
-        RETURNING id
-      `, [groupId, sessionNumber, timing.session_date, timing.session_time, DEFAULT_CLASS, group.duration || null])).rows[0];
-
-      // Convert individual sessions to group attendance
-      for (const session of individualSessions) {
-        // Move materials to group session
-        await client.query(`
-          UPDATE materials SET session_id = $1 WHERE session_id = $2 AND student_id = $3
-        `, [groupSession.id, session.id, session.student_id]);
-
-        // Create group attendance record
-        await client.query(`
-          INSERT INTO session_attendance (session_id, student_id, attendance)
-          VALUES ($1, $2, $3)
-          ON CONFLICT (session_id, student_id) DO UPDATE SET attendance = EXCLUDED.attendance
-        `, [groupSession.id, session.student_id, session.attendance || 'Pending']);
-
-        // Delete the individual session
-        await client.query('DELETE FROM sessions WHERE id = $1', [session.id]);
+      if (!groupSession) {
+        groupSession = (await client.query(`
+          INSERT INTO sessions (group_id, session_type, session_number, session_date, session_time, class_link, status, duration)
+          VALUES ($1, 'Group', $2, $3, $4, $5, 'Pending', $6)
+          RETURNING id
+        `, [
+          groupId,
+          sessionNumber++,
+          firstSession.session_date,
+          firstSession.session_time,
+          DEFAULT_CLASS,
+          group.duration || null
+        ])).rows[0];
       }
 
-      sessionNumber++;
-      enrolled++;
+      for (const session of sessions) {
+        await client.query(
+          'UPDATE materials SET session_id = $1 WHERE session_id = $2 AND student_id = $3',
+          [groupSession.id, session.id, session.student_id]
+        );
+        await client.query(
+          'UPDATE makeup_classes SET scheduled_session_id = $1 WHERE scheduled_session_id = $2',
+          [groupSession.id, session.id]
+        );
+        await client.query(`
+          INSERT INTO session_attendance (session_id, student_id, attendance)
+          VALUES ($1, $2, 'Pending')
+          ON CONFLICT (session_id, student_id) DO NOTHING
+        `, [groupSession.id, session.student_id]);
+        await client.query('DELETE FROM sessions WHERE id = $1', [session.id]);
+        affectedStudents.add(String(session.student_id));
+        enrolled++;
+      }
     }
 
     await client.query('COMMIT');
+    affectedStudents.forEach(studentId => clearStudentSessionsCache(studentId));
+    clearAdminDashboardCache();
     res.json({
       success: true,
       message: `Successfully enrolled students in ${enrolled} group classes`,
@@ -25393,6 +25300,30 @@ function getSessionSlotKey(sessionDate, sessionTime) {
   return `${date}|${time}`;
 }
 
+function getGroupTimingPatternKey(dayOfWeek, sessionTime, sessionDate) {
+  let day = dayOfWeek === null || dayOfWeek === undefined || dayOfWeek === ''
+    ? Number.NaN
+    : Number(dayOfWeek);
+  if (!Number.isInteger(day) || day < 0 || day > 6) {
+    const date = String(sessionDate || '').slice(0, 10);
+    day = new Date(`${date}T00:00:00Z`).getUTCDay();
+  }
+  const time = String(sessionTime || '').slice(0, 5);
+  return Number.isInteger(day) && day >= 0 && day <= 6 && time
+    ? `${day}|${time}`
+    : '';
+}
+
+function getSessionGroupTimingPatternKey(sessionDate, sessionTime) {
+  const date = sessionDate instanceof Date
+    ? sessionDate.toISOString().slice(0, 10)
+    : String(sessionDate || '').slice(0, 10);
+  const dateValue = new Date(`${date}T00:00:00Z`);
+  if (Number.isNaN(dateValue.getTime())) return '';
+  const day = dateValue.getUTCDay();
+  return getGroupTimingPatternKey(day, sessionTime);
+}
+
 app.post('/api/groups/:groupId/merge-matching-sessions', async (req, res) => {
   const client = await pool.connect();
   try {
@@ -25416,14 +25347,13 @@ app.post('/api/groups/:groupId/merge-matching-sessions', async (req, res) => {
     `, [groupId])).rows;
 
     const groupTimings = (await client.query(`
-      SELECT session_date, session_time
+      SELECT session_date, session_time, day_of_week
       FROM group_timings
       WHERE group_id = $1
     `, [groupId])).rows;
-    const groupTimingKeys = new Set(groupTimings.map(timing => {
-      const utc = istToUTC(timing.session_date, timing.session_time, group.timezone || 'Asia/Kolkata');
-      return getSessionSlotKey(utc.date, utc.time);
-    }));
+    const groupTimingKeys = new Set(groupTimings.map(timing =>
+      getGroupTimingPatternKey(timing.day_of_week, timing.session_time, timing.session_date)
+    ));
 
     const grouped = new Map();
     for (const row of rows) {
@@ -25453,7 +25383,8 @@ app.post('/api/groups/:groupId/merge-matching-sessions', async (req, res) => {
       const key = getSessionSlotKey(session_date, session_time);
       const existingGroupSession = groupSessionMap.get(key);
 
-      if (slotRows.length < 2 && !existingGroupSession && !groupTimingKeys.has(key)) continue;
+      if (slotRows.length < 2 && !existingGroupSession
+        && !groupTimingKeys.has(getSessionGroupTimingPatternKey(session_date, session_time))) continue;
 
       const mergedGroupStatus = groupStatusForMergedSlot(slotRows, existingGroupSession?.status);
       let groupSession = existingGroupSession

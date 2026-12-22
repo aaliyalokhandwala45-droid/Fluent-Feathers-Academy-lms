@@ -4247,14 +4247,10 @@ I'm passionate about helping children develop confidence in communication!"></te
         </div>
         <div style="margin:20px 0;padding:16px;background:#f7fafc;border:1px solid #e2e8f0;border-radius:10px;">
           <h3 style="margin:0 0 8px;color:#2d3748;">Batch Days & Class Times</h3>
-          <p style="margin:0 0 12px;color:#718096;">Choose days and class times in the batch timezone. Saving replaces future pending batch classes and schedules the next 12 weeks for active enrolled students. Already scheduled or completed classes are kept.</p>
-          <div class="form-group" style="max-width:280px;">
-            <label for="editGroupScheduleStartDate">Schedule starts on *</label>
-            <input id="editGroupScheduleStartDate" type="date">
-          </div>
+          <p style="margin:0 0 12px;color:#718096;">The batch stays active until you delete it. Set its recurring days and times here; this does not book classes. Only separately booked classes appear in student portals.</p>
           <div id="editGroupScheduleStatus" style="margin-bottom:10px;color:#718096;"></div>
           <div id="editGroupScheduleDays" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;"></div>
-          <button type="button" id="saveGroupScheduleButton" onclick="saveGroupScheduleFromEdit()" class="btn btn-primary" style="margin-top:14px;">Save Schedule for Enrolled Students</button>
+          <button type="button" id="saveGroupScheduleButton" onclick="saveGroupScheduleFromEdit()" class="btn btn-primary" style="margin-top:14px;">Save Weekly Schedule</button>
         </div>
         <button type="submit" class="btn btn-primary">Update Group</button>
       </form>
@@ -5984,8 +5980,7 @@ if (dueEl) {
         document.getElementById('editGroupDuration').value = group.duration;
         document.getElementById('editGroupTimezone').value = group.timezone;
         document.getElementById('editGroupMaxStudents').value = group.max_students;
-        document.getElementById('editGroupScheduleStartDate').value = formatLocalDateInput(new Date());
-        document.getElementById('editGroupScheduleStatus').textContent = 'Saving a schedule creates 12 weeks of group classes for all active enrolled students.';
+        document.getElementById('editGroupScheduleStatus').textContent = 'Saving these days and times does not book any classes.';
         renderEditGroupScheduleDays([]);
 
         const timingsRes = await fetch(`/api/groups/${id}/timings`);
@@ -6015,7 +6010,9 @@ if (dueEl) {
 
       const scheduleByDay = new Map();
       timings.forEach(timing => {
-        let day = Number(timing.day_of_week);
+        let day = timing.day_of_week === null || timing.day_of_week === undefined
+          ? Number.NaN
+          : Number(timing.day_of_week);
         if (!Number.isInteger(day) || day < 0 || day > 6) {
           day = new Date(`${String(timing.session_date || '').slice(0, 10)}T00:00:00Z`).getUTCDay();
         }
@@ -6049,7 +6046,7 @@ if (dueEl) {
         alert('Select at least one weekday and enter its class time.');
         return;
       }
-      if (!confirm('This will replace upcoming pending group classes and create the selected schedule for the next 12 weeks for all active students enrolled in this batch. Already scheduled or completed classes will be kept. Continue?')) {
+      if (!confirm('Save these recurring batch days and times without booking any classes? Only classes booked separately will appear in student portals.')) {
         return;
       }
 
@@ -6062,8 +6059,6 @@ if (dueEl) {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            startDate: document.getElementById('editGroupScheduleStartDate').value,
-            numWeeks: 12,
             timezone: document.getElementById('editGroupTimezone').value,
             duration: document.getElementById('editGroupDuration').value,
             selectedDays
@@ -6138,18 +6133,22 @@ if (dueEl) {
           timingsRes.json()
         ]);
         const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-        const batchDays = [...new Set(timings.map(timing => Number(timing.day_of_week))
-          .filter(day => Number.isInteger(day) && day >= 0 && day < dayNames.length))]
-          .sort((a, b) => a - b);
-        const scheduleHtml = timings.length
-          ? `<p><strong>Batch days:</strong> ${batchDays.map(day => dayNames[day]).join(', ') || 'Not set'}</p>
-             <ul style="list-style:none;padding:0;">${timings.map(timing => {
-               const date = String(timing.session_date || '').slice(0, 10);
-               const dateLabel = date
-                 ? new Date(`${date}T00:00:00Z`).toLocaleDateString('en-IN', { timeZone: 'UTC', weekday: 'long', day: 'numeric', month: 'short', year: 'numeric' })
-                 : 'Date unavailable';
-               return `<li style="padding:8px 10px;background:#f7fafc;margin-bottom:5px;border-radius:5px;">${escapeHtml(dateLabel)} at ${escapeHtml(String(timing.session_time || '').slice(0, 5))}</li>`;
-             }).join('')}</ul>`
+        const scheduleByDay = new Map();
+        timings.forEach(timing => {
+          let day = timing.day_of_week === null || timing.day_of_week === undefined
+            ? Number.NaN
+            : Number(timing.day_of_week);
+          if (!Number.isInteger(day) || day < 0 || day >= dayNames.length) {
+            day = new Date(`${String(timing.session_date || '').slice(0, 10)}T00:00:00Z`).getUTCDay();
+          }
+          scheduleByDay.set(day, String(timing.session_time || '').slice(0, 5));
+        });
+        const scheduleHtml = scheduleByDay.size
+          ? `<p><strong>Recurring batch days & times:</strong></p>
+             <ul style="list-style:none;padding:0;">${[...scheduleByDay.entries()]
+               .sort(([dayA], [dayB]) => dayA - dayB)
+               .map(([day, time]) => `<li style="padding:8px 10px;background:#f7fafc;margin-bottom:5px;border-radius:5px;">${dayNames[day]} at ${escapeHtml(time)}</li>`)
+               .join('')}</ul>`
           : '<p><strong>Batch days:</strong> No schedule has been set.</p>';
         content.innerHTML = `
           <h3>${escapeHtml(group.group_name)}</h3>
