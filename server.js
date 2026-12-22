@@ -15496,7 +15496,12 @@ app.get('/api/sessions/:sessionId/group-attendance', async (req, res) => {
           AND lower(trim(COALESCE(all_student_sessions.status, ''))) NOT IN ('cancelled', 'cancelled by parent', 'excused', 'unexcused', 'missed', 'absent')
           AND lower(trim(COALESCE(all_student_sessions.student_attendance, ''))) NOT IN ('excused', 'unexcused', 'missed', 'absent')
       ) counted ON true
+      -- Ignore stale Pending entries that older roster auto-fill created after class start.
       WHERE sa.session_id = $1
+        AND (
+          lower(trim(COALESCE(sa.attendance, 'Pending'))) <> 'pending'
+          OR sa.created_at <= (cs.session_date + cs.session_time)
+        )
       ORDER BY st.name
     `, [req.params.sessionId]);
 
@@ -15581,6 +15586,48 @@ app.get('/api/sessions/:sessionId/group-attendance', async (req, res) => {
           ORDER BY st.name
         `, [req.params.sessionId]);
       }
+    }
+
+    // Pending entries need current paid or scheduled-makeup entitlement.
+    const pendingStudentIds = [...new Set(result.rows
+      .filter(row => String(row.attendance || 'Pending').trim().toLowerCase() === 'pending')
+      .map(row => row.student_id))];
+    if (pendingStudentIds.length > 0) {
+      const eligibility = await pool.query(`
+        SELECT st.id,
+          (
+            EXISTS (
+              SELECT 1
+              FROM payment_history ph
+              WHERE ph.student_id = st.id
+                AND COALESCE(ph.amount, 0) > 0
+                AND LOWER(TRIM(COALESCE(ph.payment_status, 'paid'))) IN ('paid', 'completed')
+            )
+            OR EXISTS (
+              SELECT 1
+              FROM payment_renewals pr
+              WHERE pr.student_id = st.id
+                AND COALESCE(pr.amount, 0) > 0
+                AND LOWER(TRIM(COALESCE(pr.status, 'paid'))) IN ('paid', 'completed')
+            )
+          ) AS has_paid_account
+        FROM students st
+        WHERE st.id = ANY($1)
+      `, [pendingStudentIds]);
+      const paidStudentIds = eligibility.rows
+        .filter(row => row.has_paid_account)
+        .map(row => row.id);
+      const balanceChecks = await Promise.all(paidStudentIds.map(async studentId => {
+        const balance = await getStudentSessionBalance(studentId);
+        const hasEntitlement = Number(balance?.paid_remaining_sessions) > 0
+          || Number(balance?.scheduled_makeup_credits) > 0;
+        return [String(studentId), hasEntitlement];
+      }));
+      const studentEntitlementById = new Map(balanceChecks);
+      result.rows = result.rows.filter(row =>
+        String(row.attendance || 'Pending').trim().toLowerCase() !== 'pending'
+        || studentEntitlementById.get(String(row.student_id))
+      );
     }
 
     res.type('application/json');
