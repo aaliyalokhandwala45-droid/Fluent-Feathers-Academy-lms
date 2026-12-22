@@ -1100,20 +1100,6 @@
             <div class="form-group"><label>Max Students *</label><input type="number" id="groupMaxStudents" value="10" required></div>
         </div><button type="submit" class="btn btn-primary">Create Group</button></form></div>
 
-      <div class="section">
-        <h2>🗓️ Batch Timings</h2>
-        <p style="color:#718096;">Choose any batch to set or update its weekdays and class times.</p>
-        <div class="form-row" style="align-items:flex-end;">
-          <div class="form-group" style="max-width:420px;">
-            <label for="batchScheduleGroup">Select batch *</label>
-            <select id="batchScheduleGroup" required>
-              <option value="">Select batch...</option>
-            </select>
-          </div>
-          <button type="button" class="btn btn-primary" onclick="openSelectedBatchSchedule()">Set Batch Timings</button>
-        </div>
-      </div>
-
       <!-- Group Enrollment -->
       <div class="section"><h2>🔀 Merge Matching Private Sessions into Group</h2>
         <div class="form-group" style="max-width: 400px; margin-bottom: 20px;">
@@ -4259,6 +4245,17 @@ I'm passionate about helping children develop confidence in communication!"></te
           </div>
           <div class="form-group"><label>Max Students *</label><input type="number" id="editGroupMaxStudents" required></div>
         </div>
+        <div style="margin:20px 0;padding:16px;background:#f7fafc;border:1px solid #e2e8f0;border-radius:10px;">
+          <h3 style="margin:0 0 8px;color:#2d3748;">Batch Days & Class Times</h3>
+          <p style="margin:0 0 12px;color:#718096;">Choose days and class times in the batch timezone. Saving replaces future pending batch classes and schedules the next 12 weeks for active enrolled students. Already scheduled or completed classes are kept.</p>
+          <div class="form-group" style="max-width:280px;">
+            <label for="editGroupScheduleStartDate">Schedule starts on *</label>
+            <input id="editGroupScheduleStartDate" type="date">
+          </div>
+          <div id="editGroupScheduleStatus" style="margin-bottom:10px;color:#718096;"></div>
+          <div id="editGroupScheduleDays" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;"></div>
+          <button type="button" id="saveGroupScheduleButton" onclick="saveGroupScheduleFromEdit()" class="btn btn-primary" style="margin-top:14px;">Save Schedule for Enrolled Students</button>
+        </div>
         <button type="submit" class="btn btn-primary">Update Group</button>
       </form>
     </div>
@@ -4271,41 +4268,6 @@ I'm passionate about helping children develop confidence in communication!"></te
         <button onclick="closeViewGroupModal()" class="btn btn-danger btn-sm">✕</button>
       </div>
       <div id="viewGroupModalContent">Loading batch details...</div>
-    </div>
-  </div>
-
-  <div id="groupScheduleModal" class="modal">
-    <div class="modal-content" style="max-width:700px;">
-      <div class="modal-header">
-        <h2 id="groupScheduleTitle">Set Batch Schedule</h2>
-        <button type="button" onclick="closeGroupScheduleModal()" class="btn btn-danger btn-sm">✕</button>
-      </div>
-      <form id="groupScheduleForm">
-        <input type="hidden" id="groupScheduleId">
-        <div class="form-row">
-          <div class="form-group">
-            <label for="groupScheduleStartDate">Start date *</label>
-            <input id="groupScheduleStartDate" type="date" required>
-          </div>
-          <div class="form-group">
-            <label for="groupScheduleWeeks">Number of weeks *</label>
-            <input id="groupScheduleWeeks" type="number" min="1" max="52" value="12" required>
-          </div>
-        </div>
-        <div class="form-row">
-          <div class="form-group">
-            <label for="groupScheduleTime1">Time option 1 *</label>
-            <input id="groupScheduleTime1" type="time" required>
-          </div>
-          <div class="form-group">
-            <label for="groupScheduleTime2">Time option 2 (optional)</label>
-            <input id="groupScheduleTime2" type="time">
-          </div>
-        </div>
-        <p style="color:#718096;">Choose the weekdays for this batch and which time option applies to each day.</p>
-        <div id="groupScheduleDays" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;margin-bottom:18px;"></div>
-        <button type="submit" class="btn btn-primary">Save Batch Schedule</button>
-      </form>
     </div>
   </div>
 
@@ -6014,6 +5976,7 @@ if (dueEl) {
     async function editGroup(id) {
       try {
         const res = await fetch(`/api/groups/${id}/full`);
+        if (!res.ok) throw new Error('Could not load batch details');
         const group = await res.json();
         document.getElementById('editGroupId').value = group.id;
         document.getElementById('editGroupName').value = group.group_name;
@@ -6021,9 +5984,101 @@ if (dueEl) {
         document.getElementById('editGroupDuration').value = group.duration;
         document.getElementById('editGroupTimezone').value = group.timezone;
         document.getElementById('editGroupMaxStudents').value = group.max_students;
+        document.getElementById('editGroupScheduleStartDate').value = formatLocalDateInput(new Date());
+        document.getElementById('editGroupScheduleStatus').textContent = 'Saving a schedule creates 12 weeks of group classes for all active enrolled students.';
+        renderEditGroupScheduleDays([]);
+
+        const timingsRes = await fetch(`/api/groups/${id}/timings`);
+        if (timingsRes.ok) {
+          renderEditGroupScheduleDays(await timingsRes.json());
+        } else {
+          const error = await timingsRes.json().catch(() => ({}));
+          document.getElementById('editGroupScheduleStatus').textContent =
+            error.error || `Could not load the saved schedule (${timingsRes.status}).`;
+        }
         document.getElementById('editGroupModal').classList.add('active');
       } catch(err) {
         alert('Error loading group: ' + err.message);
+      }
+    }
+
+    function renderEditGroupScheduleDays(timings) {
+      const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+      const container = document.getElementById('editGroupScheduleDays');
+      container.innerHTML = dayNames.map((dayName, day) => `
+        <div class="edit-group-schedule-day" style="display:flex;align-items:center;gap:8px;padding:9px;background:#fff;border:1px solid #e2e8f0;border-radius:6px;">
+          <input id="editGroupScheduleDay-${day}" type="checkbox" name="editGroupScheduleDay" value="${day}" onchange="toggleEditGroupScheduleDay(this)" style="width:auto;margin:0;">
+          <label for="editGroupScheduleDay-${day}" style="flex:1;margin:0;">${dayName}</label>
+          <input type="time" name="editGroupScheduleTime" data-day="${day}" disabled aria-label="${dayName} class time" style="width:112px;padding:5px;border:1px solid #cbd5e0;border-radius:5px;">
+        </div>
+      `).join('');
+
+      const scheduleByDay = new Map();
+      timings.forEach(timing => {
+        let day = Number(timing.day_of_week);
+        if (!Number.isInteger(day) || day < 0 || day > 6) {
+          day = new Date(`${String(timing.session_date || '').slice(0, 10)}T00:00:00Z`).getUTCDay();
+        }
+        if (!scheduleByDay.has(day)) {
+          scheduleByDay.set(day, String(timing.session_time || '').slice(0, 5));
+        }
+      });
+
+      scheduleByDay.forEach((time, day) => {
+        const checkbox = container.querySelector(`input[name="editGroupScheduleDay"][value="${day}"]`);
+        if (!checkbox) return;
+        checkbox.checked = true;
+        checkbox.closest('.edit-group-schedule-day').querySelector('input[type="time"]').value = time;
+        toggleEditGroupScheduleDay(checkbox);
+      });
+    }
+
+    function toggleEditGroupScheduleDay(checkbox) {
+      const timeInput = checkbox.closest('.edit-group-schedule-day').querySelector('input[type="time"]');
+      timeInput.disabled = !checkbox.checked;
+    }
+
+    async function saveGroupScheduleFromEdit() {
+      const groupId = document.getElementById('editGroupId').value;
+      const selectedDays = Array.from(document.querySelectorAll('input[name="editGroupScheduleDay"]:checked'))
+        .map(checkbox => ({
+          day: Number(checkbox.value),
+          time: document.querySelector(`input[name="editGroupScheduleTime"][data-day="${checkbox.value}"]`).value
+        }));
+      if (selectedDays.length === 0 || selectedDays.some(day => !day.time)) {
+        alert('Select at least one weekday and enter its class time.');
+        return;
+      }
+      if (!confirm('This will replace upcoming pending group classes and create the selected schedule for the next 12 weeks for all active students enrolled in this batch. Already scheduled or completed classes will be kept. Continue?')) {
+        return;
+      }
+
+      const button = document.getElementById('saveGroupScheduleButton');
+      const originalLabel = button.textContent;
+      button.disabled = true;
+      button.textContent = 'Saving schedule...';
+      try {
+        const response = await fetch(`/api/groups/${groupId}/set-timings`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            startDate: document.getElementById('editGroupScheduleStartDate').value,
+            numWeeks: 12,
+            timezone: document.getElementById('editGroupTimezone').value,
+            duration: document.getElementById('editGroupDuration').value,
+            selectedDays
+          })
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Failed to save batch schedule');
+        document.getElementById('editGroupScheduleStatus').textContent = result.message;
+        await loadGroups();
+        alert('✅ ' + result.message);
+      } catch(error) {
+        alert('❌ ' + error.message);
+      } finally {
+        button.disabled = false;
+        button.textContent = originalLabel;
       }
     }
 
@@ -6117,143 +6172,6 @@ if (dueEl) {
     function closeViewGroupModal() {
       document.getElementById('viewGroupModal').classList.remove('active');
     }
-
-    async function openGroupScheduleModal(groupId) {
-      const group = allGroups.find(item => Number(item.id) === Number(groupId));
-      if (!group) {
-        alert('Could not find this batch. Refresh the groups list and try again.');
-        return;
-      }
-
-      const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-      const daysContainer = document.getElementById('groupScheduleDays');
-      daysContainer.innerHTML = dayNames.map((dayName, day) => `
-        <label class="group-schedule-day" style="display:flex;align-items:center;gap:8px;padding:9px;background:#f7fafc;border-radius:6px;">
-          <input type="checkbox" name="groupScheduleDay" value="${day}" onchange="toggleGroupScheduleDay(this)" style="width:auto;margin:0;">
-          <span style="flex:1;">${dayName}</span>
-          <select name="groupScheduleDayTime" data-day="${day}" disabled style="padding:5px;border:1px solid #cbd5e0;border-radius:5px;">
-            <option value="1">Time 1</option>
-            <option value="2">Time 2</option>
-          </select>
-        </label>
-      `).join('');
-      document.getElementById('groupScheduleId').value = group.id;
-      document.getElementById('groupScheduleTitle').textContent = `Set Schedule - ${group.group_name}`;
-      document.getElementById('groupScheduleStartDate').value = formatLocalDateInput(new Date());
-      document.getElementById('groupScheduleWeeks').value = '12';
-      document.getElementById('groupScheduleTime1').value = '';
-      document.getElementById('groupScheduleTime2').value = '';
-
-      try {
-        const response = await fetch(`/api/groups/${groupId}/timings`);
-        if (!response.ok) {
-          const error = await response.json().catch(() => ({}));
-          throw new Error(error.error || `Could not load the current batch schedule (${response.status})`);
-        }
-        const timings = await response.json();
-
-        if (timings.length > 0) {
-          const timeOptions = [...new Set(timings.map(timing => String(timing.session_time || '').slice(0, 5)))].sort();
-          if (timeOptions.length > 2) {
-            throw new Error('This batch has more than two different class times. Update its schedule through support to avoid losing a time.');
-          }
-          document.getElementById('groupScheduleTime1').value = timeOptions[0] || '';
-          document.getElementById('groupScheduleTime2').value = timeOptions[1] || '';
-
-          const sortedDates = timings.map(timing => String(timing.session_date || '').slice(0, 10)).filter(Boolean).sort();
-          if (sortedDates.length > 0) {
-            document.getElementById('groupScheduleStartDate').value = sortedDates[0];
-            const firstDate = new Date(`${sortedDates[0]}T00:00:00Z`).getTime();
-            const lastDate = new Date(`${sortedDates[sortedDates.length - 1]}T00:00:00Z`).getTime();
-            document.getElementById('groupScheduleWeeks').value = String(Math.max(1, Math.floor((lastDate - firstDate) / 604800000) + 1));
-          }
-
-          const dayTimeByDay = new Map();
-          timings.forEach(timing => {
-            let day = Number(timing.day_of_week);
-            if (!Number.isInteger(day) || day < 0 || day > 6) {
-              day = new Date(`${String(timing.session_date).slice(0, 10)}T00:00:00Z`).getUTCDay();
-            }
-            if (!dayTimeByDay.has(day)) {
-              const timeIndex = Math.max(0, timeOptions.indexOf(String(timing.session_time || '').slice(0, 5)));
-              dayTimeByDay.set(day, timeIndex > 0 ? 2 : 1);
-            }
-          });
-          dayTimeByDay.forEach((timeSlot, day) => {
-            const checkbox = daysContainer.querySelector(`input[name="groupScheduleDay"][value="${day}"]`);
-            if (checkbox) {
-              checkbox.checked = true;
-              checkbox.closest('.group-schedule-day').querySelector('select').value = String(timeSlot);
-              toggleGroupScheduleDay(checkbox);
-            }
-          });
-        }
-
-        document.getElementById('groupScheduleModal').classList.add('active');
-      } catch (error) {
-        alert(error.message);
-      }
-    }
-
-    function toggleGroupScheduleDay(checkbox) {
-      const timeSelect = checkbox.closest('.group-schedule-day').querySelector('select');
-      timeSelect.disabled = !checkbox.checked;
-    }
-
-    function closeGroupScheduleModal() {
-      document.getElementById('groupScheduleModal').classList.remove('active');
-    }
-
-    function openSelectedBatchSchedule() {
-      const groupId = document.getElementById('batchScheduleGroup').value;
-      if (!groupId) {
-        alert('Select a batch first.');
-        return;
-      }
-      openGroupScheduleModal(groupId);
-    }
-
-    document.getElementById('groupScheduleForm').addEventListener('submit', async event => {
-      event.preventDefault();
-      const groupId = document.getElementById('groupScheduleId').value;
-      const selectedDays = Array.from(document.querySelectorAll('input[name="groupScheduleDay"]:checked'))
-        .map(checkbox => ({
-          day: Number(checkbox.value),
-          timeSlot: Number(document.querySelector(`select[name="groupScheduleDayTime"][data-day="${checkbox.value}"]`).value)
-        }));
-      if (selectedDays.length === 0) {
-        alert('Select at least one batch day.');
-        return;
-      }
-
-      const payload = {
-        startDate: document.getElementById('groupScheduleStartDate').value,
-        numWeeks: Number(document.getElementById('groupScheduleWeeks').value),
-        time1: document.getElementById('groupScheduleTime1').value,
-        time2: document.getElementById('groupScheduleTime2').value || null,
-        selectedDays
-      };
-      const submitButton = event.submitter || event.target.querySelector('button[type="submit"]');
-      const originalLabel = submitButton.textContent;
-      submitButton.disabled = true;
-      submitButton.textContent = 'Saving...';
-      try {
-        const response = await fetch(`/api/groups/${groupId}/set-timings`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        const result = await response.json();
-        if (!response.ok) throw new Error(result.error || 'Failed to save batch schedule');
-        closeGroupScheduleModal();
-        alert('✅ ' + result.message);
-      } catch (error) {
-        alert('❌ ' + error.message);
-      } finally {
-        submitButton.disabled = false;
-        submitButton.textContent = originalLabel;
-      }
-    });
 
     document.getElementById('addStudentForm').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -9086,15 +9004,9 @@ if (dueEl) {
       try {
         const res = await fetch('/api/groups');
         allGroups = await res.json();
-        document.getElementById('groupsBody').innerHTML = allGroups.map(g => `<tr><td><strong>${escapeHtml(g.group_name)}</strong></td><td>${escapeHtml(g.program_name)}</td><td>${escapeHtml(g.duration)}</td><td>${g.enrolled_students||0}</td><td>${g.max_students}</td><td><button onclick="viewGroupDetails(${g.id})" class="btn btn-sm btn-primary">View</button> <button onclick="openGroupScheduleModal(${g.id})" class="btn btn-sm" style="background:#3182ce;color:white;">Schedule</button> <button onclick="editGroup(${g.id})" class="btn btn-sm btn-warning">Edit</button> <button onclick="openEnrollModal(${g.id})" class="btn btn-sm btn-success">Enroll</button> <button onclick="goToGroupSchedule(${g.id})" class="btn btn-sm" style="background:#9f7aea;color:white;">🔀 Merge</button> <button onclick="deleteGroup(${g.id})" class="btn btn-sm btn-danger">Delete</button></td></tr>`).join('');
+        document.getElementById('groupsBody').innerHTML = allGroups.map(g => `<tr><td><strong>${escapeHtml(g.group_name)}</strong></td><td>${escapeHtml(g.program_name)}</td><td>${escapeHtml(g.duration)}</td><td>${g.enrolled_students||0}</td><td>${g.max_students}</td><td><button onclick="viewGroupDetails(${g.id})" class="btn btn-sm btn-primary">View</button> <button onclick="editGroup(${g.id})" class="btn btn-sm btn-warning">Edit</button> <button onclick="openEnrollModal(${g.id})" class="btn btn-sm btn-success">Enroll</button> <button onclick="goToGroupSchedule(${g.id})" class="btn btn-sm" style="background:#9f7aea;color:white;">🔀 Merge</button> <button onclick="deleteGroup(${g.id})" class="btn btn-sm btn-danger">Delete</button></td></tr>`).join('');
         const groupOptions = allGroups.map(group => `<option value="${group.id}">${escapeHtml(group.group_name)}</option>`).join('');
         document.getElementById('groupEnrollGroup').innerHTML = '<option value="">Select group...</option>' + groupOptions;
-        const batchScheduleSelect = document.getElementById('batchScheduleGroup');
-        const previousBatch = batchScheduleSelect.value;
-        batchScheduleSelect.innerHTML = '<option value="">Select batch...</option>' + groupOptions;
-        if (allGroups.some(group => String(group.id) === previousBatch)) {
-          batchScheduleSelect.value = previousBatch;
-        }
       } catch(e) {
         console.error(e);
       }
@@ -11164,10 +11076,9 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
         const res = await fetch('/api/groups', {method:'POST', headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)});
         const result = await res.json();
         if(res.ok) {
-          alert('✅ Batch created. Set its days and times in the Batch Timings section.');
+          alert('✅ Batch created. Set its days and times from Edit Group.');
           e.target.reset();
           await loadGroups();
-          document.getElementById('batchScheduleGroup').value = String(result.groupId);
           loadDashboardStats();
         } else {
           alert('❌ Failed: ' + result.error);
