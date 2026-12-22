@@ -4285,6 +4285,29 @@ async function runMigrations() {
       console.log('ℹ️ Migration 65 note:', err.message);
     }
 
+    // Migration 66: Ensure recurring group schedules exist in databases created before this table was added to setup SQL
+    try {
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS group_timings (
+          id SERIAL PRIMARY KEY,
+          group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+          session_date DATE NOT NULL,
+          session_time TIME NOT NULL,
+          day_of_week INTEGER CHECK (day_of_week >= 0 AND day_of_week <= 6),
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+      await client.query('CREATE INDEX IF NOT EXISTS idx_group_timings_group_date ON group_timings(group_id, session_date, session_time)');
+      await client.query('ALTER TABLE group_timings ENABLE ROW LEVEL SECURITY');
+      await client.query('DROP POLICY IF EXISTS "Allow all for service role" ON group_timings');
+      await client.query('DROP POLICY IF EXISTS "Service role full access" ON group_timings');
+      await client.query('DROP POLICY IF EXISTS "Service role only" ON group_timings');
+      await client.query('CREATE POLICY "Service role only" ON group_timings FOR ALL TO service_role USING (true) WITH CHECK (true)');
+      console.log('✅ Migration 66: Ensured recurring group schedule table and service-role access');
+    } catch (err) {
+      console.error('❌ Migration 66 failed to create group_timings:', err.message);
+    }
+
     console.log('✅ All database migrations completed successfully!');
 
     // Auto-sync badges for students who should have them

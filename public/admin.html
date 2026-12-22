@@ -1100,6 +1100,20 @@
             <div class="form-group"><label>Max Students *</label><input type="number" id="groupMaxStudents" value="10" required></div>
         </div><button type="submit" class="btn btn-primary">Create Group</button></form></div>
 
+      <div class="section">
+        <h2>🗓️ Batch Timings</h2>
+        <p style="color:#718096;">Choose any batch to set or update its weekdays and class times.</p>
+        <div class="form-row" style="align-items:flex-end;">
+          <div class="form-group" style="max-width:420px;">
+            <label for="batchScheduleGroup">Select batch *</label>
+            <select id="batchScheduleGroup" required>
+              <option value="">Select batch...</option>
+            </select>
+          </div>
+          <button type="button" class="btn btn-primary" onclick="openSelectedBatchSchedule()">Set Batch Timings</button>
+        </div>
+      </div>
+
       <!-- Group Enrollment -->
       <div class="section"><h2>🔀 Merge Matching Private Sessions into Group</h2>
         <div class="form-group" style="max-width: 400px; margin-bottom: 20px;">
@@ -6132,7 +6146,10 @@ if (dueEl) {
 
       try {
         const response = await fetch(`/api/groups/${groupId}/timings`);
-        if (!response.ok) throw new Error('Could not load the current batch schedule');
+        if (!response.ok) {
+          const error = await response.json().catch(() => ({}));
+          throw new Error(error.error || `Could not load the current batch schedule (${response.status})`);
+        }
         const timings = await response.json();
 
         if (timings.length > 0) {
@@ -6185,6 +6202,15 @@ if (dueEl) {
 
     function closeGroupScheduleModal() {
       document.getElementById('groupScheduleModal').classList.remove('active');
+    }
+
+    function openSelectedBatchSchedule() {
+      const groupId = document.getElementById('batchScheduleGroup').value;
+      if (!groupId) {
+        alert('Select a batch first.');
+        return;
+      }
+      openGroupScheduleModal(groupId);
     }
 
     document.getElementById('groupScheduleForm').addEventListener('submit', async event => {
@@ -9061,7 +9087,14 @@ if (dueEl) {
         const res = await fetch('/api/groups');
         allGroups = await res.json();
         document.getElementById('groupsBody').innerHTML = allGroups.map(g => `<tr><td><strong>${escapeHtml(g.group_name)}</strong></td><td>${escapeHtml(g.program_name)}</td><td>${escapeHtml(g.duration)}</td><td>${g.enrolled_students||0}</td><td>${g.max_students}</td><td><button onclick="viewGroupDetails(${g.id})" class="btn btn-sm btn-primary">View</button> <button onclick="openGroupScheduleModal(${g.id})" class="btn btn-sm" style="background:#3182ce;color:white;">Schedule</button> <button onclick="editGroup(${g.id})" class="btn btn-sm btn-warning">Edit</button> <button onclick="openEnrollModal(${g.id})" class="btn btn-sm btn-success">Enroll</button> <button onclick="goToGroupSchedule(${g.id})" class="btn btn-sm" style="background:#9f7aea;color:white;">🔀 Merge</button> <button onclick="deleteGroup(${g.id})" class="btn btn-sm btn-danger">Delete</button></td></tr>`).join('');
-        document.getElementById('groupEnrollGroup').innerHTML = '<option value="">Select group...</option>' + allGroups.map(g => `<option value="${g.id}">${g.group_name}</option>`).join('');
+        const groupOptions = allGroups.map(group => `<option value="${group.id}">${escapeHtml(group.group_name)}</option>`).join('');
+        document.getElementById('groupEnrollGroup').innerHTML = '<option value="">Select group...</option>' + groupOptions;
+        const batchScheduleSelect = document.getElementById('batchScheduleGroup');
+        const previousBatch = batchScheduleSelect.value;
+        batchScheduleSelect.innerHTML = '<option value="">Select batch...</option>' + groupOptions;
+        if (allGroups.some(group => String(group.id) === previousBatch)) {
+          batchScheduleSelect.value = previousBatch;
+        }
       } catch(e) {
         console.error(e);
       }
@@ -11131,11 +11164,11 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
         const res = await fetch('/api/groups', {method:'POST', headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)});
         const result = await res.json();
         if(res.ok) {
-          alert('✅ Group created successfully!');
+          alert('✅ Batch created. Set its days and times in the Batch Timings section.');
           e.target.reset();
           await loadGroups();
+          document.getElementById('batchScheduleGroup').value = String(result.groupId);
           loadDashboardStats();
-          openGroupScheduleModal(result.groupId);
         } else {
           alert('❌ Failed: ' + result.error);
         }
