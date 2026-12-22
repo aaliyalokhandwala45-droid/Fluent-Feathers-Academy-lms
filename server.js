@@ -13903,11 +13903,12 @@ app.post('/api/groups/:groupId/set-timings', async (req, res) => {
     await client.query('DELETE FROM group_timings WHERE group_id = $1', [groupId]);
 
     // Insert new timings
-    const start = new Date(startDate);
+    const start = new Date(`${String(startDate).slice(0, 10)}T00:00:00.000Z`);
     for (let week = 0; week < numWeeks; week++) {
       for (const dayInfo of selectedDays) {
         const classDate = new Date(start);
-        classDate.setDate(start.getDate() + week * 7 + dayInfo.day);
+        const daysUntilSelectedDay = (Number(dayInfo.day) - start.getUTCDay() + 7) % 7;
+        classDate.setUTCDate(start.getUTCDate() + week * 7 + daysUntilSelectedDay);
 
         const time = dayInfo.timeSlot === 1 ? time1 : (time2 || time1);
 
@@ -13948,6 +13949,9 @@ app.get('/api/groups/:groupId/timings', async (req, res) => {
 
 app.get('/api/groups/:groupId/matching-private-sessions', async (req, res) => {
   try {
+    const group = (await pool.query('SELECT timezone FROM groups WHERE id = $1', [req.params.groupId])).rows[0];
+    if (!group) return res.status(404).json({ error: 'Group not found' });
+
     const rows = (await pool.query(`
       SELECT s.id as session_id, s.student_id, s.session_date, s.session_time, s.session_number, s.status,
              st.name as student_name, st.parent_name, st.parent_email
@@ -13961,6 +13965,16 @@ app.get('/api/groups/:groupId/matching-private-sessions', async (req, res) => {
       ORDER BY s.session_date, s.session_time, st.name
     `, [req.params.groupId])).rows;
 
+    const groupTimings = (await pool.query(`
+      SELECT session_date, session_time
+      FROM group_timings
+      WHERE group_id = $1
+    `, [req.params.groupId])).rows;
+    const groupTimingKeys = new Set(groupTimings.map(timing => {
+      const utc = istToUTC(timing.session_date, timing.session_time, group.timezone || 'Asia/Kolkata');
+      return getSessionSlotKey(utc.date, utc.time);
+    }));
+
     const groupSessions = (await pool.query(`
       SELECT session_date, session_time, id, status
       FROM sessions
@@ -13969,18 +13983,19 @@ app.get('/api/groups/:groupId/matching-private-sessions', async (req, res) => {
         AND COALESCE(status, 'Pending') NOT IN ('Cancelled', 'Cancelled by Parent')
     `, [req.params.groupId])).rows;
 
-    const groupSessionMap = new Map(groupSessions.map(gs => [`${gs.session_date}|${gs.session_time}`, gs]));
+    const groupSessionMap = new Map(groupSessions.map(gs => [getSessionSlotKey(gs.session_date, gs.session_time), gs]));
 
     const grouped = new Map();
     for (const row of rows) {
-      const key = `${row.session_date}|${row.session_time}`;
+      const key = getSessionSlotKey(row.session_date, row.session_time);
       if (!grouped.has(key)) {
         grouped.set(key, {
           session_date: row.session_date,
           session_time: row.session_time,
           students: [],
           existing_group_session_id: groupSessionMap.get(key)?.id || null,
-          existing_group_session_status: groupSessionMap.get(key)?.status || null
+          existing_group_session_status: groupSessionMap.get(key)?.status || null,
+          matches_group_timing: groupTimingKeys.has(key)
         });
       }
       grouped.get(key).students.push({
@@ -13995,7 +14010,7 @@ app.get('/api/groups/:groupId/matching-private-sessions', async (req, res) => {
     }
 
     const matches = Array.from(grouped.values())
-      .filter(slot => slot.students.length >= 2 || slot.existing_group_session_id)
+      .filter(slot => slot.students.length >= 2 || slot.existing_group_session_id || slot.matches_group_timing)
       .map(slot => ({
         ...slot,
         student_count: slot.students.length
@@ -25163,6 +25178,14 @@ function privateStatusAlreadyCounted(privateStatus) {
     .includes(String(privateStatus || '').trim().toLowerCase());
 }
 
+function getSessionSlotKey(sessionDate, sessionTime) {
+  const date = sessionDate instanceof Date
+    ? sessionDate.toISOString().slice(0, 10)
+    : String(sessionDate || '').slice(0, 10);
+  const time = String(sessionTime || '').slice(0, 8);
+  return `${date}|${time}`;
+}
+
 app.post('/api/groups/:groupId/merge-matching-sessions', async (req, res) => {
   const client = await pool.connect();
   try {
@@ -25185,9 +25208,19 @@ app.post('/api/groups/:groupId/merge-matching-sessions', async (req, res) => {
       ORDER BY s.session_date, s.session_time, st.name
     `, [groupId])).rows;
 
+    const groupTimings = (await client.query(`
+      SELECT session_date, session_time
+      FROM group_timings
+      WHERE group_id = $1
+    `, [groupId])).rows;
+    const groupTimingKeys = new Set(groupTimings.map(timing => {
+      const utc = istToUTC(timing.session_date, timing.session_time, group.timezone || 'Asia/Kolkata');
+      return getSessionSlotKey(utc.date, utc.time);
+    }));
+
     const grouped = new Map();
     for (const row of rows) {
-      const key = `${row.session_date}|${row.session_time}`;
+      const key = getSessionSlotKey(row.session_date, row.session_time);
       if (!grouped.has(key)) grouped.set(key, []);
       grouped.get(key).push(row);
     }
@@ -25202,7 +25235,7 @@ app.post('/api/groups/:groupId/merge-matching-sessions', async (req, res) => {
         AND session_type = 'Group'
         AND COALESCE(status, 'Pending') NOT IN ('Cancelled', 'Cancelled by Parent')
     `, [groupId])).rows;
-    const groupSessionMap = new Map(existingGroupSessions.map(gs => [`${gs.session_date}|${gs.session_time}`, gs]));
+    const groupSessionMap = new Map(existingGroupSessions.map(gs => [getSessionSlotKey(gs.session_date, gs.session_time), gs]));
 
     let mergedSlots = 0;
     let mergedStudents = 0;
@@ -25210,10 +25243,10 @@ app.post('/api/groups/:groupId/merge-matching-sessions', async (req, res) => {
 
     for (const slotRows of grouped.values()) {
       const { session_date, session_time } = slotRows[0];
-      const key = `${session_date}|${session_time}`;
+      const key = getSessionSlotKey(session_date, session_time);
       const existingGroupSession = groupSessionMap.get(key);
 
-      if (slotRows.length < 2 && !existingGroupSession) continue;
+      if (slotRows.length < 2 && !existingGroupSession && !groupTimingKeys.has(key)) continue;
 
       const mergedGroupStatus = groupStatusForMergedSlot(slotRows, existingGroupSession?.status);
       let groupSession = existingGroupSession

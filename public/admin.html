@@ -1111,7 +1111,7 @@
 
         <div id="groupEnrollSection" style="display: none;">
           <h3 style="color: #4a5568; margin-bottom: 15px;">👥 Simple Workflow: Schedule Individually, Then Merge</h3>
-          <p style="color: #718096; font-size: 0.9rem; margin-bottom: 12px;">Use private scheduling for each child first. Then come here to merge only the slots where 2 or more students in the same group already have the exact same date and time.</p>
+          <p style="color: #718096; font-size: 0.9rem; margin-bottom: 12px;">Enroll each child in this group first, then schedule their private classes. Merge slots where 2 or more students in the group share the exact date and time, or where a student matches a scheduled group session or recurring group time.</p>
           <div style="background:#f0f9ff; border-left:4px solid #3182ce; padding:14px 16px; border-radius:8px; margin-bottom:20px; color:#2d3748; font-size:0.9rem;">
             This keeps session counts, makeup credits, and weekly frequency individual for each student, while still letting you turn matching classes into one group session for resources and attendance.
           </div>
@@ -5239,6 +5239,18 @@ I'm passionate about helping children develop confidence in communication!"></te
       }
     }
 
+    function parseLocalDateInput(value) {
+      const [year, month, day] = value.split('-').map(Number);
+      return new Date(year, month - 1, day);
+    }
+
+    function formatLocalDateInput(date) {
+      const year = date.getFullYear();
+      const month = String(date.getMonth() + 1).padStart(2, '0');
+      const day = String(date.getDate()).padStart(2, '0');
+      return `${year}-${month}-${day}`;
+    }
+
     function getAdminTimezoneLabel() {
       return new Intl.DateTimeFormat('en-US', { timeZone: getAdminTimezone(), timeZoneName: 'short' })
         .formatToParts(new Date()).find(part => part.type === 'timeZoneName')?.value || getAdminTimezone();
@@ -6144,7 +6156,7 @@ if (dueEl) {
       if (!time1El.value) return alert('Please select Time Option 1');
       if (daysCheckboxes.length === 0) return alert('Please select at least one day of the week');
 
-      const startDate = new Date(startDateEl.value);
+      const startDate = parseLocalDateInput(startDateEl.value);
       const numSessions = parseInt(numSessionsEl.value, 10);
       const time1 = time1El.value;
       const time2 = time2El.value || time1;
@@ -6168,7 +6180,7 @@ if (dueEl) {
 
       while (count < numSessions && iterations < maxIterations) {
         if (selectedDays.includes(currentDate.getDay())) {
-          const dateStr = currentDate.toISOString().split('T')[0];
+          const dateStr = formatLocalDateInput(currentDate);
           const dayName = dayNames[currentDate.getDay()];
           const optionForDay = dayTimeMap[currentDate.getDay()] || '1';
           const timeForDay = optionForDay === '2' ? time2 : time1;
@@ -9456,7 +9468,7 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
         const matches = await matchesRes.json();
 
         if (!Array.isArray(matches) || matches.length === 0) {
-          studentsList.innerHTML = '<p style="color: #718096; font-style: italic;">No merge-ready slots found yet. You can merge when 2 or more private students share the same date and time, or when a private student matches an already-running group slot.</p>';
+          studentsList.innerHTML = '<p style="color: #718096; font-style: italic;">No merge-ready slots found yet. You can merge when 2 or more private students share the same date and time, or when a private student matches an existing group session or recurring group time.</p>';
           return;
         }
 
@@ -9475,8 +9487,13 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
           const existingGroupNote = slot.existing_group_session_id
             ? `<span style="display:inline-block; background:#e6fffa; color:#234e52; border:1px solid #81e6d9; padding:5px 10px; border-radius:999px; font-size:0.82rem; font-weight:600; margin:4px 6px 0 0;">Existing batch already booked at this time</span>`
             : '';
+          const recurringGroupNote = slot.matches_group_timing
+            ? `<span style="display:inline-block; background:#ebf8ff; color:#2c5282; border:1px solid #90cdf4; padding:5px 10px; border-radius:999px; font-size:0.82rem; font-weight:600; margin:4px 6px 0 0;">Matches recurring group time</span>`
+            : '';
           const slotSummary = slot.existing_group_session_id
             ? `${slot.students.length} private student${slot.students.length !== 1 ? 's' : ''} can join this existing group slot`
+            : slot.matches_group_timing
+            ? `${slot.students.length} student${slot.students.length !== 1 ? 's' : ''} match the recurring group schedule`
             : `${slot.student_count} students already booked individually at this same slot`;
 
           return `
@@ -9496,6 +9513,7 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
             <div style="font-size: 0.9rem; color: #2d3748;">
               ${studentBadges}
               ${existingGroupNote}
+              ${recurringGroupNote}
             </div>
           </div>
         `;
@@ -9510,7 +9528,7 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
     async function enrollStudentsInGroup() {
       const groupId = document.getElementById('groupEnrollGroup').value;
 
-      if (!confirm('Merge all matching private slots in this group into group classes?\n\nThis includes slots where 2 or more students share the exact same date and time, or a private session that already matches an existing group slot. Individual session counts and makeup balances will stay unchanged.')) {
+      if (!confirm('Merge all matching private slots in this group into group classes?\n\nThis includes slots where 2 or more students share the exact same date and time, or a private session that matches an existing or recurring group time. Individual session counts and makeup balances will stay unchanged.')) {
         return;
       }
 
@@ -11150,7 +11168,7 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
           // Set default start date to tomorrow
           const tomorrow = new Date();
           tomorrow.setDate(tomorrow.getDate() + 1);
-          document.getElementById('extraStartDate').value = tomorrow.toISOString().split('T')[0];
+          document.getElementById('extraStartDate').value = formatLocalDateInput(tomorrow);
           document.getElementById('extraPreviewList').innerHTML = '';
           document.getElementById('extraSubmitBtn').style.display = 'none';
         }
@@ -11173,14 +11191,14 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
       // Generate sessions
       extraSessionsPreview = [];
       const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-      let current = new Date(startDate);
+      let current = parseLocalDateInput(startDate);
       let count = 0;
       let iterations = 0;
 
       while (count < numSessions && iterations < 365) {
         if (selectedDays.includes(current.getDay())) {
           extraSessionsPreview.push({
-            date: current.toISOString().split('T')[0],
+            date: formatLocalDateInput(current),
             time: classTime,
             day: dayNames[current.getDay()]
           });
