@@ -15763,14 +15763,42 @@ app.post('/api/sessions/:sessionId/group-attendance', async (req, res) => {
       }
     }
 
-    const pendingAttendance = await client.query(
-      `SELECT COUNT(*)::int AS pending_count
-       FROM session_attendance
-       WHERE session_id = $1
-         AND COALESCE(attendance, 'Pending') = 'Pending'`,
-      [sessionId]
-    );
-    const nextSessionStatus = pendingAttendance.rows[0]?.pending_count > 0 ? 'Pending' : 'Completed';
+    const pendingAttendance = await client.query(`
+      SELECT DISTINCT sa.student_id,
+        (
+          EXISTS (
+            SELECT 1
+            FROM payment_history ph
+            WHERE ph.student_id = sa.student_id
+              AND COALESCE(ph.amount, 0) > 0
+              AND LOWER(TRIM(COALESCE(ph.payment_status, 'paid'))) IN ('paid', 'completed')
+          )
+          OR EXISTS (
+            SELECT 1
+            FROM payment_renewals pr
+            WHERE pr.student_id = sa.student_id
+              AND COALESCE(pr.amount, 0) > 0
+              AND LOWER(TRIM(COALESCE(pr.status, 'paid'))) IN ('paid', 'completed')
+          )
+        ) AS has_paid_account
+      FROM session_attendance sa
+      JOIN sessions s ON s.id = sa.session_id
+      JOIN students st ON st.id = sa.student_id
+      WHERE sa.session_id = $1
+        AND st.is_active = true
+        AND COALESCE(sa.attendance, 'Pending') = 'Pending'
+        AND sa.created_at <= (s.session_date + s.session_time)
+    `, [sessionId]);
+    const paidPendingStudentIds = pendingAttendance.rows
+      .filter(row => row.has_paid_account)
+      .map(row => row.student_id);
+    const pendingBalanceChecks = await Promise.all(paidPendingStudentIds.map(async studentId => {
+      const balance = await getStudentSessionBalance(studentId, client);
+      return Number(balance?.paid_remaining_sessions) > 0
+        || Number(balance?.scheduled_makeup_credits) > 0;
+    }));
+    const hasPendingAttendance = pendingBalanceChecks.some(Boolean);
+    const nextSessionStatus = hasPendingAttendance ? 'Pending' : 'Completed';
     await client.query('UPDATE sessions SET status = $1 WHERE id = $2', [nextSessionStatus, sessionId]);
     await client.query('COMMIT');
 
@@ -15784,7 +15812,7 @@ app.post('/api/sessions/:sessionId/group-attendance', async (req, res) => {
       }
     }
 
-    res.json({ message: 'Group attendance marked successfully!' });
+    res.json({ message: 'Group attendance marked successfully!', session_status: nextSessionStatus });
   } catch (err) {
     await client.query('ROLLBACK');
     res.status(500).json({ error: err.message });

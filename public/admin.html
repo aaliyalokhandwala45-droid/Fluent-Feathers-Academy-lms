@@ -8145,12 +8145,12 @@ if (dueEl) {
             const unexcusedBtnClass = (s.attendance === 'Absent' || s.attendance === 'Unexcused') ? 'btn-att-active-absent' : '';
             const childSessionNumber = s.student_session_number ? `#${s.student_session_number}` : '-';
             const reverseButton = statusText !== 'Pending'
-              ? `<button onclick="saveGroupAttendance(${sessionId}, ${s.student_id}, 'Pending', '${s.student_name}')" class="btn btn-sm" style="background:#718096; color:white;" title="Undo this attendance mark and return this student to the joining list">↩ Reverse</button>`
+              ? `<button data-attendance-reverse onclick="saveGroupAttendance(${sessionId}, ${s.student_id}, 'Pending', '${s.student_name}')" class="btn btn-sm" style="background:#718096; color:white;" title="Undo this attendance mark and return this student to the joining list">↩ Reverse</button>`
               : '';
             return `<tr id="att-row-${s.student_id}"><td>${s.student_name}</td><td id="att-session-number-${s.student_id}" style="font-weight:700; color:#4a5568;">${childSessionNumber}</td><td id="att-status-${s.student_id}"><span class="att-badge ${statusClass}">${statusText}</span></td><td>
-              <button onclick="saveGroupAttendance(${sessionId}, ${s.student_id}, 'Present', '${s.student_name}')" class="btn btn-sm btn-success ${presentBtnClass}">✓ Present</button>
-              <button onclick="saveGroupAttendance(${sessionId}, ${s.student_id}, 'Excused', '${s.student_name}')" class="btn btn-sm" style="background:#dd6b20; color:white; ${excusedBtnClass}" title="Absent with makeup credit">⚠️ Excused</button>
-              <button onclick="saveGroupAttendance(${sessionId}, ${s.student_id}, 'Unexcused', '${s.student_name}')" class="btn btn-sm btn-danger ${unexcusedBtnClass}" title="Absent without makeup credit">✗ Unexcused</button>
+              <button data-attendance="Present" aria-pressed="${s.attendance === 'Present'}" onclick="saveGroupAttendance(${sessionId}, ${s.student_id}, 'Present', '${s.student_name}')" class="btn btn-sm btn-success ${presentBtnClass}">✓ Present</button>
+              <button data-attendance="Excused" aria-pressed="${s.attendance === 'Excused'}" onclick="saveGroupAttendance(${sessionId}, ${s.student_id}, 'Excused', '${s.student_name}')" class="btn btn-sm ${excusedBtnClass}" style="background:#dd6b20; color:white;" title="Absent with makeup credit">⚠️ Excused</button>
+              <button data-attendance="Unexcused" aria-pressed="${s.attendance === 'Absent' || s.attendance === 'Unexcused'}" onclick="saveGroupAttendance(${sessionId}, ${s.student_id}, 'Unexcused', '${s.student_name}')" class="btn btn-sm btn-danger ${unexcusedBtnClass}" title="Absent without makeup credit">✗ Unexcused</button>
               ${reverseButton}
             </td></tr>`;
           }).join('') + `</tbody></table>`;
@@ -8173,12 +8173,49 @@ if (dueEl) {
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({ attendanceData: [{ student_id: studentId, attendance: status }] })
         });
+        const result = await res.json();
         if(res.ok) {
+          if (result.session_status) {
+            const pastSession = allPastSessions.find(session => String(session.id) === String(sessionId));
+            if (pastSession) {
+              pastSession.status = result.session_status;
+              filterPastSessions();
+            }
+          }
           // Update UI immediately using CSS classes
           const statusCell = document.getElementById(`att-status-${studentId}`);
           if (statusCell) {
             const badgeClass = status === 'Present' ? 'att-badge-present' : status === 'Excused' ? 'att-badge-excused' : status === 'Pending' ? 'att-badge-pending' : 'att-badge-absent';
             statusCell.innerHTML = `<span class="att-badge ${badgeClass}">${status}</span>`;
+          }
+          const row = document.getElementById(`att-row-${studentId}`);
+          if (row) {
+            const activeClassByStatus = {
+              Present: 'btn-att-active-present',
+              Excused: 'btn-att-active-excused',
+              Unexcused: 'btn-att-active-absent'
+            };
+            row.querySelectorAll('button[data-attendance]').forEach(button => {
+              button.classList.remove('btn-att-active-present', 'btn-att-active-excused', 'btn-att-active-absent');
+              button.setAttribute('aria-pressed', String(button.dataset.attendance === status));
+              if (button.dataset.attendance === status && activeClassByStatus[status]) {
+                button.classList.add(activeClassByStatus[status]);
+              }
+            });
+            let reverseButton = row.querySelector('button[data-attendance-reverse]');
+            if (status === 'Pending' && reverseButton) {
+              reverseButton.remove();
+            } else if (status !== 'Pending' && !reverseButton) {
+              reverseButton = document.createElement('button');
+              reverseButton.type = 'button';
+              reverseButton.dataset.attendanceReverse = '';
+              reverseButton.className = 'btn btn-sm';
+              reverseButton.style.cssText = 'background:#718096; color:white;';
+              reverseButton.title = 'Undo this attendance mark and return this student to the joining list';
+              reverseButton.textContent = '↩ Reverse';
+              reverseButton.addEventListener('click', () => saveGroupAttendance(sessionId, studentId, 'Pending', studentName));
+              row.querySelector('td:last-child').appendChild(reverseButton);
+            }
           }
           const sessionNumberCell = document.getElementById(`att-session-number-${studentId}`);
           if (sessionNumberCell && (status === 'Excused' || status === 'Unexcused' || status === 'Pending')) {
@@ -8198,8 +8235,7 @@ if (dueEl) {
           const extraMsg = status === 'Excused' ? ' (makeup credit granted)' : status === 'Unexcused' ? ' (no makeup credit)' : status === 'Pending' ? ' (joining restored)' : '';
           alert(status === 'Pending' ? `${emoji} ${studentName} attendance reversed${extraMsg}` : `${emoji} ${studentName} marked as ${status}${extraMsg}`);
         } else {
-          const err = await res.json();
-          alert('❌ Failed: ' + (err.error || 'Unknown error'));
+          alert('❌ Failed: ' + (result.error || 'Unknown error'));
         }
       } catch(e) {
         alert('❌ Error: ' + e.message);
