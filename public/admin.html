@@ -3865,8 +3865,9 @@ I'm passionate about helping children develop confidence in communication!"></te
             </select>
           </div>
           <div class="form-group" id="convertGroupSelectWrapper" style="display:none;">
-            <label>Select Group *</label>
-            <select id="convertGroupId"></select>
+            <label>Select Batches * (choose one or more)</label>
+            <select id="convertGroupId" multiple size="4" style="min-height:100px;"></select>
+            <small style="display:block;margin-top:5px;color:#718096;">Hold Ctrl (Windows) or Command (Mac) to select multiple batches.</small>
           </div>
         </div>
         <div class="form-row">
@@ -5281,7 +5282,7 @@ I'm passionate about helping children develop confidence in communication!"></te
       const date = new Date(`${dateStr}T${timeStr}Z`);
       if (isNaN(date.getTime())) return null;
       const parts = new Intl.DateTimeFormat('en-CA', {
-        timeZone: getAdminTimezone(), year: 'numeric', month: '2-digit', day: '2-digit',
+        timeZone: session.session_type === 'Group' && session.session_timezone ? session.session_timezone : getAdminTimezone(), year: 'numeric', month: '2-digit', day: '2-digit',
         hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
       }).formatToParts(date).reduce((result, part) => (result[part.type] = part.value, result), {});
       return { date: `${parts.year}-${parts.month}-${parts.day}`, time: `${parts.hour}:${parts.minute}` };
@@ -9055,9 +9056,10 @@ if (dueEl) {
       document.getElementById('enrollModalTitle').textContent = `Enroll Students in ${group.group_name}`;
 
       try {
-        const availableStudents = allStudents.filter(s => !s.group_id || s.group_id !== groupId);
         const enrolledRes = await fetch(`/api/groups/${groupId}/students`);
         const enrolledStudents = await enrolledRes.json();
+        const enrolledIds = new Set(enrolledStudents.map(s => String(s.id)));
+        const availableStudents = allStudents.filter(s => !enrolledIds.has(String(s.id)));
 
         let content = `<h3>Currently Enrolled (${enrolledStudents.length}/${group.max_students})</h3>`;
         if (enrolledStudents.length > 0) {
@@ -11185,7 +11187,18 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
 
       try {
         const res = await fetch(`/api/sessions/${studentId}`);
-        const sessions = await res.json();
+        const allSessions = await res.json();
+        const todayKey = formatLocalDateInput(new Date());
+        const sessions = (Array.isArray(allSessions) ? allSessions : []).filter(session => {
+          const localDate = getAdminLocalSessionParts(session)?.date;
+          if (!localDate || localDate >= todayKey) return true;
+          const status = String(session.status || '').trim().toLowerCase();
+          const attendance = String(session.student_attendance || '').trim().toLowerCase();
+          const recordedOutcomes = ['completed', 'excused', 'unexcused', 'missed', 'absent', 'present'];
+          return String(session.session_type || '').toLowerCase() === 'group'
+            ? ['excused', 'unexcused', 'missed', 'absent', 'present'].includes(attendance)
+            : recordedOutcomes.includes(status);
+        });
         const student = allStudents.find(s => s.id == studentId);
 
         // Count makeup credits for this student
@@ -12321,8 +12334,8 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
       const leadId = document.getElementById('convertDemoId').value;
       const classType = document.getElementById('convertClassType').value;
       const needsGroup = classType === 'Group' || classType === 'Semi Batch';
-      const groupId = needsGroup ? document.getElementById('convertGroupId').value : null;
-      if (needsGroup && !groupId) return alert('Please select a group');
+      const groupIds = needsGroup ? Array.from(document.getElementById('convertGroupId').selectedOptions).map(option => Number(option.value)).filter(Number.isInteger) : [];
+      if (needsGroup && !groupIds.length) return alert('Please select at least one batch');
 
       const data = {
         program_name: document.getElementById('convertProgram').value,
@@ -12336,7 +12349,8 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
         parent_timezone: document.getElementById('convertTimezone').value,
         send_welcome_email: document.getElementById('convertSendEmail').checked,
         class_type: classType,
-        group_id: groupId
+        group_id: groupIds[0] || null,
+        group_ids: groupIds
       };
 
       try {

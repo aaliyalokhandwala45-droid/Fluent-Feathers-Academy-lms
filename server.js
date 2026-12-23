@@ -4308,6 +4308,30 @@ async function runMigrations() {
       console.error('❌ Migration 66 failed to create group_timings:', err.message);
     }
 
+    // Migration 67: A student may belong to more than one batch. Keep the
+    // legacy students.group_id column for older features, and store all
+    // memberships in this join table.
+    try {
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS group_students (
+          group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+          student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          PRIMARY KEY (group_id, student_id)
+        )
+      `);
+      await client.query(`INSERT INTO group_students (group_id, student_id)
+        SELECT group_id, id FROM students WHERE group_id IS NOT NULL
+        ON CONFLICT (group_id, student_id) DO NOTHING`);
+      await client.query('CREATE INDEX IF NOT EXISTS idx_group_students_student ON group_students(student_id)');
+      await client.query('ALTER TABLE group_students ENABLE ROW LEVEL SECURITY');
+      await client.query('DROP POLICY IF EXISTS "Service role only" ON group_students');
+      await client.query('CREATE POLICY "Service role only" ON group_students FOR ALL TO service_role USING (true) WITH CHECK (true)');
+      console.log('✅ Migration 67: Multi-batch student enrollment enabled');
+    } catch (err) {
+      console.error('❌ Migration 67 failed:', err.message);
+    }
+
     console.log('✅ All database migrations completed successfully!');
 
     // Auto-sync badges for students who should have them
@@ -12094,7 +12118,7 @@ app.get('/api/calendar/sessions', async (req, res) => {
     const groupSessions = await pool.query(`
       SELECT s.id, s.student_id, s.group_id, s.session_date, s.session_time, s.session_number, s.status,
              'Group' as session_type,
-             g.group_name as student_name
+             g.group_name as student_name, g.timezone as session_timezone
       FROM sessions s
       JOIN groups g ON s.group_id = g.id
       WHERE s.group_id IS NOT NULL
@@ -12638,7 +12662,7 @@ app.put('/api/demo-leads/:id', async (req, res) => {
 
 // Convert demo lead to permanent student
 app.post('/api/demo-leads/:id/convert', async (req, res) => {
-  const { program_name, duration, per_session_fee, currency, total_sessions, amount_paid, payment_method, timezone, parent_timezone, send_welcome_email, class_type, group_id, is_summer_camp } = req.body;
+  const { program_name, duration, per_session_fee, currency, total_sessions, amount_paid, payment_method, timezone, parent_timezone, send_welcome_email, class_type, group_id, group_ids, is_summer_camp } = req.body;
   try {
     // Get demo lead info
     const lead = await pool.query('SELECT * FROM demo_leads WHERE id = $1', [req.params.id]);
@@ -12647,13 +12671,22 @@ app.post('/api/demo-leads/:id/convert', async (req, res) => {
     }
     const demoLead = lead.rows[0];
 
-    // Get group info if group-linked student
-    let groupName = null;
     const isGroupLinkedStudent = class_type === 'Group' || class_type === 'Semi Batch';
-    if (isGroupLinkedStudent && group_id) {
-      const group = await pool.query('SELECT group_name FROM groups WHERE id = $1', [group_id]);
-      if (group.rows.length > 0) groupName = group.rows[0].group_name;
+    const selectedGroupIds = isGroupLinkedStudent
+      ? [...new Set((Array.isArray(group_ids) && group_ids.length ? group_ids : (group_id ? [group_id] : [])).map(Number).filter(Number.isInteger))]
+      : [];
+    if (isGroupLinkedStudent && !selectedGroupIds.length) return res.status(400).json({ error: 'Select at least one batch' });
+    const selectedGroups = selectedGroupIds.length
+      ? await pool.query('SELECT id, group_name, max_students FROM groups WHERE id = ANY($1::int[])', [selectedGroupIds])
+      : { rows: [] };
+    if (selectedGroups.rows.length !== selectedGroupIds.length) return res.status(400).json({ error: 'One or more selected batches no longer exist' });
+    for (const group of selectedGroups.rows) {
+      const count = await pool.query('SELECT COUNT(*) AS count FROM group_students gs JOIN students s ON s.id = gs.student_id WHERE gs.group_id = $1 AND s.is_active = true', [group.id]);
+      if (Number(count.rows[0].count) >= Number(group.max_students)) {
+        return res.status(400).json({ error: `${group.group_name} is full` });
+      }
     }
+    const groupName = selectedGroups.rows[0]?.group_name || null;
 
     const studentTimezone = timezone || demoLead.student_timezone || 'Asia/Kolkata';
     const parentTimezone = parent_timezone || demoLead.parent_timezone || studentTimezone || 'Asia/Kolkata';
@@ -12666,6 +12699,11 @@ app.post('/api/demo-leads/:id/convert', async (req, res) => {
     `, [demoLead.child_name, demoLead.child_grade, demoLead.child_date_of_birth || null, demoLead.parent_name, demoLead.parent_email, demoLead.phone, studentTimezone, parentTimezone, program_name, class_type || 'Private', duration, currency, per_session_fee, total_sessions, amount_paid, payment_method, isGroupLinkedStudent ? (group_id || null) : null, groupName, is_summer_camp || false]);
 
     const newStudent = studentResult.rows[0];
+
+    for (const group of selectedGroups.rows) {
+      await pool.query('INSERT INTO group_students (group_id, student_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [group.id, newStudent.id]);
+      await pool.query('UPDATE groups SET current_students = current_students + 1 WHERE id = $1', [group.id]);
+    }
 
     // Record the payment in payment_history table
     await pool.query(`
@@ -13213,7 +13251,8 @@ app.get('/api/groups', async (req, res) => {
     const r = await executeQuery(`
       SELECT g.*, COUNT(DISTINCT s.id) as enrolled_students
       FROM groups g
-      LEFT JOIN students s ON g.id = s.group_id AND s.is_active = true
+      LEFT JOIN group_students gs ON gs.group_id = g.id
+      LEFT JOIN students s ON s.id = gs.student_id AND s.is_active = true
       GROUP BY g.id
       ORDER BY g.created_at DESC
     `);
@@ -13249,14 +13288,19 @@ app.post('/api/groups/:groupId/enroll', async (req, res) => {
     const group = await client.query('SELECT * FROM groups WHERE id = $1 FOR UPDATE', [groupId]);
     if (group.rows.length === 0) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Group not found' }); }
 
-    const currentCount = await client.query('SELECT COUNT(*) as count FROM students WHERE group_id = $1 AND is_active = true', [groupId]);
+    const currentCount = await client.query('SELECT COUNT(*) as count FROM group_students gs JOIN students s ON s.id = gs.student_id WHERE gs.group_id = $1 AND s.is_active = true', [groupId]);
     if (parseInt(currentCount.rows[0].count) >= group.rows[0].max_students) {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'Group is full' });
     }
 
-    await client.query('UPDATE students SET group_id = $1, group_name = $2 WHERE id = $3', [groupId, group.rows[0].group_name, student_id]);
-    await client.query('UPDATE groups SET current_students = current_students + 1 WHERE id = $1', [groupId]);
+    const student = await client.query('SELECT id FROM students WHERE id = $1 AND is_active = true', [student_id]);
+    if (!student.rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Active student not found' }); }
+    const membership = await client.query('INSERT INTO group_students (group_id, student_id) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING group_id', [groupId, student_id]);
+    if (membership.rows.length) {
+      await client.query('UPDATE students SET group_id = COALESCE(group_id, $1), group_name = COALESCE(group_name, $2) WHERE id = $3', [groupId, group.rows[0].group_name, student_id]);
+      await client.query('UPDATE groups SET current_students = current_students + 1 WHERE id = $1', [groupId]);
+    }
     await client.query('COMMIT');
 
     res.json({ success: true, message: 'Student enrolled successfully' });
@@ -13291,13 +13335,17 @@ app.delete('/api/groups/:groupId/students/:studentId', async (req, res) => {
       return res.status(404).json({ error: 'Student not found' });
     }
 
-    if (String(student.rows[0].group_id || '') !== String(groupId)) {
+    const membership = await client.query('DELETE FROM group_students WHERE group_id = $1 AND student_id = $2 RETURNING group_id', [groupId, studentId]);
+    if (!membership.rows.length && String(student.rows[0].group_id || '') !== String(groupId)) {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'Student is not enrolled in this group' });
     }
 
     await client.query(
-      'UPDATE students SET group_id = NULL, group_name = NULL WHERE id = $1',
+      `UPDATE students SET
+         group_id = (SELECT gs.group_id FROM group_students gs WHERE gs.student_id = $1 ORDER BY gs.created_at LIMIT 1),
+         group_name = (SELECT g.group_name FROM group_students gs JOIN groups g ON g.id = gs.group_id WHERE gs.student_id = $1 ORDER BY gs.created_at LIMIT 1)
+       WHERE id = $1`,
       [studentId]
     );
     await client.query(`
@@ -13346,7 +13394,8 @@ app.get('/api/groups/:groupId/students', async (req, res) => {
       SELECT s.*, COUNT(DISTINCT m.id) as makeup_credits
       FROM students s
       LEFT JOIN makeup_classes m ON s.id = m.student_id AND LOWER(m.status) = 'available'
-      WHERE s.group_id = $1 AND s.is_active = true
+      JOIN group_students gs ON gs.student_id = s.id AND gs.group_id = $1
+      WHERE s.is_active = true
       GROUP BY s.id
       ORDER BY s.name
     `, [req.params.groupId]);
@@ -14082,8 +14131,8 @@ app.get('/api/groups/:groupId/matching-private-sessions', async (req, res) => {
              st.name as student_name, st.parent_name, st.parent_email
       FROM sessions s
       INNER JOIN students st ON st.id = s.student_id
-      WHERE st.group_id = $1
-        AND st.is_active = true
+      INNER JOIN group_students gs ON gs.student_id = st.id AND gs.group_id = $1
+      WHERE st.is_active = true
         AND s.session_type = 'Private'
         AND s.group_id IS NULL
         AND COALESCE(s.status, 'Pending') NOT IN ('Cancelled', 'Cancelled by Parent')
@@ -15533,7 +15582,8 @@ app.get('/api/sessions/:sessionId/group-attendance', async (req, res) => {
           students = await pool.query(`
             SELECT s.id as student_id, s.name as student_name, 'Pending' as attendance
             FROM students s
-            WHERE s.group_id = $1 AND s.is_active = true
+            JOIN group_students gs ON gs.student_id = s.id AND gs.group_id = $1
+            WHERE s.is_active = true
               AND s.created_at::date <= $2::date
             ORDER BY s.name
           `, [groupId, sessionDate]);
@@ -25687,8 +25737,8 @@ app.post('/api/groups/:groupId/merge-matching-sessions', async (req, res) => {
              st.name as student_name
       FROM sessions s
       INNER JOIN students st ON st.id = s.student_id
-      WHERE st.group_id = $1
-        AND st.is_active = true
+      INNER JOIN group_students gs ON gs.student_id = st.id AND gs.group_id = $1
+      WHERE st.is_active = true
         AND s.session_type = 'Private'
         AND s.group_id IS NULL
         AND COALESCE(s.status, 'Pending') NOT IN ('Cancelled', 'Cancelled by Parent')
