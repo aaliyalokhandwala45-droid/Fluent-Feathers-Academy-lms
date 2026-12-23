@@ -25898,8 +25898,9 @@ await client.query(`
 // Restore future merged group attendees to individual private bookings so the
 // batch can be merged again using its current recurring day/time definitions.
 app.post('/api/groups/:groupId/unmerge-future-sessions', async (req, res) => {
-  const client = await pool.connect();
+  let client;
   try {
+    client = await pool.connect();
     const groupId = req.params.groupId;
     const group = (await client.query('SELECT id, group_name FROM groups WHERE id = $1', [groupId])).rows[0];
     if (!group) return res.status(404).json({ error: 'Group not found' });
@@ -25972,10 +25973,15 @@ app.post('/api/groups/:groupId/unmerge-future-sessions', async (req, res) => {
         : `No future booked students to unmerge in ${group.group_name}`
     });
   } catch (err) {
-    await client.query('ROLLBACK');
-    res.status(500).json({ error: err.message });
+    if (client) {
+      try { await client.query('ROLLBACK'); } catch (rollbackError) {
+        console.error('Unmerge rollback error:', rollbackError.message);
+      }
+    }
+    console.error('Group unmerge error:', err);
+    if (!res.headersSent) res.status(500).json({ error: err.message || 'Could not unmerge group sessions' });
   } finally {
-    client.release();
+    if (client) client.release();
   }
 });
 

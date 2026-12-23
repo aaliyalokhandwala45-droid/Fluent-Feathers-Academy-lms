@@ -9643,8 +9643,20 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
       if (!confirm(`Unmerge all future students from ${groupName}? Their bookings will be restored as individual sessions for this batch.`)) return;
       try {
         const response = await fetch(`/api/groups/${groupId}/unmerge-future-sessions`, { method: 'POST' });
-        const result = await response.json();
-        if (!response.ok) throw new Error(result.error || 'Could not unmerge group sessions');
+        const responseText = await response.text();
+        let result = {};
+        if (responseText.trim()) {
+          try { result = JSON.parse(responseText); }
+          catch (parseError) {
+            const details = response.status === 404
+              ? 'The server does not have this unmerge route yet. Deploy the updated server.js and try again.'
+              : `The server returned a non-JSON response (HTTP ${response.status}).`;
+            throw new Error(details);
+          }
+        }
+        if (!response.ok && response.status === 404) throw new Error('The server does not have this unmerge route yet. Deploy the updated server.js and try again.');
+        if (!response.ok) throw new Error(result.error || `Could not unmerge group sessions (HTTP ${response.status})`);
+        if (!responseText.trim()) throw new Error(`The server returned an empty response (HTTP ${response.status}).`);
         alert(result.message);
         await Promise.all([loadGroups(), loadStudents(), loadCalendar(), loadUpcomingClasses()]);
         if (document.getElementById('groupEnrollGroup')?.value === String(groupId)) loadGroupEnrollments();
@@ -14789,13 +14801,13 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
         const leads = await res.json();
         const select = document.getElementById('assessmentDemoLead');
 
-        // Filter to show completed demos or scheduled demos
-        const eligibleLeads = leads.filter(l => l.status === 'Completed' || l.status === 'Scheduled');
+        // Converted demo leads still need to be available for their demo report.
+        const eligibleLeads = leads.filter(l => ['Completed', 'Scheduled', 'Converted'].includes(l.status));
 
         select.innerHTML = '<option value="">Select Demo Lead...</option>' +
           eligibleLeads.map(l => {
             const demoDate = l.demo_date ? new Date(l.demo_date).toLocaleDateString() : 'No date';
-            const statusLabel = l.status === 'Completed' ? '✅ Demo Completed' : '📅 Scheduled';
+            const statusLabel = l.status === 'Completed' ? 'Completed demo' : l.status === 'Converted' ? 'Converted student' : 'Scheduled demo';
             return `<option value="${l.id}" data-date="${demoDate}" data-email="${l.parent_email || ''}" data-parent="${l.parent_name || ''}">${l.child_name} (${l.child_grade || 'N/A'}) - ${statusLabel} - ${demoDate}</option>`;
           }).join('');
       } catch (err) {
