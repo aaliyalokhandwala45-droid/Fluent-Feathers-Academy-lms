@@ -9042,7 +9042,7 @@ if (dueEl) {
       try {
         const res = await fetch('/api/groups');
         allGroups = await res.json();
-        document.getElementById('groupsBody').innerHTML = allGroups.map(g => `<tr><td><strong>${escapeHtml(g.group_name)}</strong></td><td>${escapeHtml(g.program_name)}</td><td>${escapeHtml(g.duration)}</td><td>${g.enrolled_students||0}</td><td>${g.max_students}</td><td><button onclick="viewGroupDetails(${g.id})" class="btn btn-sm btn-primary">View</button> <button onclick="editGroup(${g.id})" class="btn btn-sm btn-warning">Edit</button> <button onclick="openEnrollModal(${g.id})" class="btn btn-sm btn-success">Enroll</button> <button onclick="goToGroupSchedule(${g.id})" class="btn btn-sm" style="background:#9f7aea;color:white;">🔀 Merge</button> <button onclick="deleteGroup(${g.id})" class="btn btn-sm btn-danger">Delete</button></td></tr>`).join('');
+        document.getElementById('groupsBody').innerHTML = allGroups.map(g => `<tr><td><strong>${escapeHtml(g.group_name)}</strong></td><td>${escapeHtml(g.program_name)}</td><td>${escapeHtml(g.duration)}</td><td>${g.enrolled_students||0}</td><td>${g.max_students}</td><td><button onclick="viewGroupDetails(${g.id})" class="btn btn-sm btn-primary">View</button> <button onclick="editGroup(${g.id})" class="btn btn-sm btn-warning">Edit</button> <button onclick="openEnrollModal(${g.id})" class="btn btn-sm btn-success">Enroll</button> <button onclick="goToGroupSchedule(${g.id})" class="btn btn-sm" style="background:#9f7aea;color:white;">🔀 Merge</button> <button onclick="unmergeGroupFutureSessions(${g.id}, decodeURIComponent('${encodeURIComponent(g.group_name)}'))" class="btn btn-sm" style="background:#dd6b20;color:white;">Unmerge Future</button> <button onclick="deleteGroup(${g.id})" class="btn btn-sm btn-danger">Delete</button></td></tr>`).join('');
         const groupOptions = allGroups.map(group => `<option value="${group.id}">${escapeHtml(group.group_name)}</option>`).join('');
         document.getElementById('groupEnrollGroup').innerHTML = '<option value="">Select group...</option>' + groupOptions;
       } catch(e) {
@@ -9637,6 +9637,20 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
         loadGroupEnrollments();
         groupSelect.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }, 200);
+    }
+
+    async function unmergeGroupFutureSessions(groupId, groupName) {
+      if (!confirm(`Unmerge all future students from ${groupName}? Their bookings will be restored as individual sessions for this batch.`)) return;
+      try {
+        const response = await fetch(`/api/groups/${groupId}/unmerge-future-sessions`, { method: 'POST' });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Could not unmerge group sessions');
+        alert(result.message);
+        await Promise.all([loadGroups(), loadStudents(), loadCalendar(), loadUpcomingClasses()]);
+        if (document.getElementById('groupEnrollGroup')?.value === String(groupId)) loadGroupEnrollments();
+      } catch (error) {
+        alert('Could not unmerge: ' + error.message);
+      }
     }
 
     // ===== NEW GROUP ENROLLMENT FUNCTIONS =====

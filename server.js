@@ -14186,7 +14186,7 @@ app.get('/api/groups/:groupId/matching-private-sessions', async (req, res) => {
     }
 
     const matches = Array.from(grouped.values())
-      .filter(slot => slot.students.length >= 2 || slot.existing_group_session_id || slot.matches_group_timing)
+      .filter(slot => slot.matches_group_timing)
       .map(slot => ({
         ...slot,
         student_count: slot.students.length
@@ -25789,8 +25789,7 @@ app.post('/api/groups/:groupId/merge-matching-sessions', async (req, res) => {
       const key = getSessionSlotKey(session_date, session_time);
       const existingGroupSession = groupSessionMap.get(key);
 
-      if (slotRows.length < 2 && !existingGroupSession
-        && !groupTimingKeys.has(getSessionGroupTimingPatternKey(session_date, session_time, group.timezone))) continue;
+      if (!groupTimingKeys.has(getSessionGroupTimingPatternKey(session_date, session_time, group.timezone))) continue;
 
       const mergedGroupStatus = groupStatusForMergedSlot(slotRows, existingGroupSession?.status);
       let groupSession = existingGroupSession
@@ -25887,6 +25886,90 @@ await client.query(`
       message: mergedSlots > 0
         ? `Merged ${mergedSlots} matching slot${mergedSlots > 1 ? 's' : ''} into group classes for ${mergedStudents} student session${mergedStudents > 1 ? 's' : ''}`
         : 'No matching private sessions found to merge'
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+// Restore future merged group attendees to individual private bookings so the
+// batch can be merged again using its current recurring day/time definitions.
+app.post('/api/groups/:groupId/unmerge-future-sessions', async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const groupId = req.params.groupId;
+    const group = (await client.query('SELECT id, group_name FROM groups WHERE id = $1', [groupId])).rows[0];
+    if (!group) return res.status(404).json({ error: 'Group not found' });
+
+    await client.query('BEGIN');
+    const sessions = (await client.query(`
+      SELECT id, session_date, session_time, status, class_link, duration
+      FROM sessions
+      WHERE group_id = $1 AND session_type = 'Group'
+        AND COALESCE(status, 'Pending') IN ('Pending', 'Scheduled')
+        AND (session_date + session_time) AT TIME ZONE 'UTC' > NOW()
+      ORDER BY session_date, session_time, id
+      FOR UPDATE
+    `, [groupId])).rows;
+
+    let restoredStudents = 0;
+    let unmergedSlots = 0;
+    const affectedStudents = new Set();
+    for (const groupSession of sessions) {
+      const attendees = (await client.query(`
+        SELECT sa.student_id, s.duration AS student_duration
+        FROM session_attendance sa JOIN students s ON s.id = sa.student_id
+        WHERE sa.session_id = $1 AND s.is_active = true
+        ORDER BY sa.student_id
+        FOR UPDATE OF s
+      `, [groupSession.id])).rows;
+      if (!attendees.length) continue;
+      unmergedSlots++;
+
+      for (const attendee of attendees) {
+        const existing = (await client.query(`
+          SELECT id FROM sessions
+          WHERE student_id = $1 AND session_type = 'Private' AND group_id IS NULL
+            AND session_date = $2 AND session_time = $3
+          ORDER BY id LIMIT 1
+        `, [attendee.student_id, groupSession.session_date, groupSession.session_time])).rows[0];
+        const privateSession = existing || (await client.query(`
+          INSERT INTO sessions (student_id, session_type, session_number, session_date, session_time, class_link, status, duration)
+          VALUES ($1, 'Private', 1, $2, $3, $4, $5, $6)
+          RETURNING id
+        `, [attendee.student_id, groupSession.session_date, groupSession.session_time,
+          groupSession.class_link || DEFAULT_CLASS, groupSession.status || 'Pending',
+          groupSession.duration || attendee.student_duration || null])).rows[0];
+
+        await client.query(`
+          UPDATE materials SET session_id = $1, group_id = NULL
+          WHERE session_id = $2 AND student_id = $3
+        `, [privateSession.id, groupSession.id, attendee.student_id]);
+        await client.query('UPDATE class_feedback SET session_id = $1 WHERE session_id = $2 AND student_id = $3',
+          [privateSession.id, groupSession.id, attendee.student_id]);
+        await client.query('UPDATE makeup_classes SET scheduled_session_id = $1 WHERE scheduled_session_id = $2 AND student_id = $3',
+          [privateSession.id, groupSession.id, attendee.student_id]);
+        await client.query('DELETE FROM session_attendance WHERE session_id = $1 AND student_id = $2',
+          [groupSession.id, attendee.student_id]);
+        await renumberPrivateSessionsForStudent(attendee.student_id, client);
+        affectedStudents.add(String(attendee.student_id));
+        restoredStudents++;
+      }
+    }
+
+    await client.query('COMMIT');
+    affectedStudents.forEach(id => clearStudentSessionsCache(id));
+    clearAdminDashboardCache();
+    res.json({
+      success: true,
+      unmergedSlots,
+      restoredStudents,
+      message: restoredStudents
+        ? `Restored ${restoredStudents} student booking${restoredStudents === 1 ? '' : 's'} across ${unmergedSlots} future group slot${unmergedSlots === 1 ? '' : 's'} in ${group.group_name}`
+        : `No future booked students to unmerge in ${group.group_name}`
     });
   } catch (err) {
     await client.query('ROLLBACK');
