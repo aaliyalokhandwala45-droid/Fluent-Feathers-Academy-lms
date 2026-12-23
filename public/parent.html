@@ -5749,10 +5749,33 @@ setTimeout(() => {
     }
 
     function getDateStr(d) { return (d || '').includes('T') ? d.split('T')[0] : (d || ''); }
+    function getPortalDateStr(date = new Date()) {
+      try {
+        return new Intl.DateTimeFormat('en-CA', { timeZone: getPortalTimezone(), year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
+      } catch (_) { return date.toISOString().slice(0, 10); }
+    }
+    // Session date/time values are stored as wall-clock time in the parent's timezone.
+    function getSessionStartDate(session) {
+      const dateStr = getDateStr(session?.session_date);
+      let timeStr = String(session?.session_time || '00:00:00').slice(0, 8);
+      if (timeStr.length === 5) timeStr += ':00';
+      if (!dateStr) return new Date(NaN);
+      const [year, month, day] = dateStr.split('-').map(Number);
+      const [hour, minute, second] = timeStr.split(':').map(Number);
+      const targetAsUtc = Date.UTC(year, month - 1, day, hour || 0, minute || 0, second || 0);
+      let guess = targetAsUtc;
+      const formatter = new Intl.DateTimeFormat('en-CA', { timeZone: getPortalTimezone(), year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+      for (let i = 0; i < 2; i++) {
+        const parts = Object.fromEntries(formatter.formatToParts(new Date(guess)).map(p => [p.type, p.value]));
+        const represented = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute, +parts.second);
+        guess += targetAsUtc - represented;
+      }
+      return new Date(guess);
+    }
     function isSessionCancelledForStudent(session) {
       const status = String(session?.status || '').trim().toLowerCase();
       const studentAttendance = String(session?.student_attendance || '').trim().toLowerCase();
-      return ['cancelled', 'cancelled by parent', 'completed', 'missed', 'absent', 'excused', 'unexcused'].includes(status)
+      return ['cancelled', 'cancelled by parent', 'missed', 'absent', 'excused', 'unexcused'].includes(status)
         || ['cancelled', 'cancelled by parent', 'missed', 'absent', 'excused', 'unexcused'].includes(studentAttendance);
     }
 
@@ -5813,12 +5836,17 @@ setTimeout(() => {
         // Build serial numbers from ALL sessions (sorted ascending by date from API)
         buildSerialNumbers(sessions);
 
-        const today = new Date().toISOString().split('T')[0];
+        const today = getPortalDateStr();
         const upcoming = sessions.filter(s => {
           if (!s.session_date) return false;
-          if (s.session_date < today) return false;
+          const dateStr = getDateStr(s.session_date);
+          if (dateStr < today) return false;
           const status = String(s.status || '').trim().toLowerCase();
-          if (!['pending', 'scheduled'].includes(status)) return false;
+          if (!['pending', 'scheduled', 'completed'].includes(status)) return false;
+          if (status === 'completed') {
+            const classEnd = getSessionStartDate(s).getTime() + parseDurationMinutes(s.duration) * 60000;
+            if (!Number.isFinite(classEnd) || Date.now() > classEnd) return false;
+          }
           if (String(s.source_type || '').toLowerCase() === 'group'
               && String(s.student_attendance || 'pending').trim().toLowerCase() !== 'pending') return false;
           if (isSessionCancelledForStudent(s)) return false;
@@ -5855,7 +5883,7 @@ setTimeout(() => {
           const classDurationMins = parseDurationMinutes(s.duration);
 
           // Check if within join window: 5 mins before start until end of class
-          const sessionDateTime = new Date(dateStr + 'T' + s.session_time + 'Z');
+          const sessionDateTime = getSessionStartDate(s);
           const now = new Date();
           const diffMinutes = (sessionDateTime - now) / (1000 * 60);
 
