@@ -5775,23 +5775,13 @@ setTimeout(() => {
         return new Intl.DateTimeFormat('en-CA', { timeZone: getPortalTimezone(), year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
       } catch (_) { return date.toISOString().slice(0, 10); }
     }
-    // Session date/time values are stored as wall-clock time in the parent's timezone.
+    // Session date/time values are stored as UTC; convert them for the parent's timezone.
     function getSessionStartDate(session) {
       const dateStr = getDateStr(session?.session_date);
       let timeStr = String(session?.session_time || '00:00:00').slice(0, 8);
       if (timeStr.length === 5) timeStr += ':00';
       if (!dateStr) return new Date(NaN);
-      const [year, month, day] = dateStr.split('-').map(Number);
-      const [hour, minute, second] = timeStr.split(':').map(Number);
-      const targetAsUtc = Date.UTC(year, month - 1, day, hour || 0, minute || 0, second || 0);
-      let guess = targetAsUtc;
-      const formatter = new Intl.DateTimeFormat('en-CA', { timeZone: getPortalTimezone(), year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
-      for (let i = 0; i < 2; i++) {
-        const parts = Object.fromEntries(formatter.formatToParts(new Date(guess)).map(p => [p.type, p.value]));
-        const represented = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute, +parts.second);
-        guess += targetAsUtc - represented;
-      }
-      return new Date(guess);
+      return new Date(`${dateStr}T${timeStr}Z`);
     }
     function isSessionLiveNow(session) {
       const start = getSessionStartDate(session).getTime();
@@ -5870,7 +5860,7 @@ setTimeout(() => {
         const today = getPortalDateStr();
         const upcoming = sessions.filter(s => {
           if (!s.session_date) return false;
-          const dateStr = getDateStr(s.session_date);
+          const dateStr = getPortalDateStr(getSessionStartDate(s));
           if (dateStr < today) return false;
           if (isSessionEnded(s)) return false;
           const status = String(s.status || '').trim().toLowerCase();
@@ -6074,12 +6064,12 @@ setTimeout(() => {
               ? ['present', 'absent', 'unexcused'].includes(attendance)
               : ['completed', 'missed', 'unexcused'].includes(status);
           })
-          .map(s => getDateStr(s.session_date))
+          .map(s => getPortalDateStr(getSessionStartDate(s)))
           .filter(Boolean)
           .sort()[0] || null;
         allPastSessions = sessions.filter(s => {
           if (!s.session_date) return false;
-          const sessionDate = getDateStr(s.session_date);
+          const sessionDate = getPortalDateStr(getSessionStartDate(s));
           if (!firstClassDate || sessionDate < firstClassDate) return false;
           return !isSessionLiveNow(s) && (sessionDate < today || isSessionEnded(s));
         }).sort((a, b) => {
