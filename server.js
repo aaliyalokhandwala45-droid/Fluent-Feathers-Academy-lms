@@ -14135,6 +14135,7 @@ app.get('/api/groups/:groupId/matching-private-sessions', async (req, res) => {
       WHERE st.is_active = true
         AND s.session_type = 'Private'
         AND s.group_id IS NULL
+        AND (s.session_date + s.session_time) AT TIME ZONE 'UTC' > NOW()
         AND COALESCE(s.status, 'Pending') NOT IN ('Cancelled', 'Cancelled by Parent')
       ORDER BY s.session_date, s.session_time, st.name
     `, [req.params.groupId])).rows;
@@ -14205,7 +14206,11 @@ app.post('/api/groups/:groupId/enroll-students', async (req, res) => {
     const group = (await client.query('SELECT * FROM groups WHERE id = $1', [groupId])).rows[0];
     if (!group) return res.status(404).json({ error: 'Group not found' });
 
-    const students = (await client.query('SELECT id, name FROM students WHERE group_id = $1 AND is_active = true', [groupId])).rows;
+    const students = (await client.query(`
+      SELECT s.id, s.name
+      FROM group_students gs JOIN students s ON s.id = gs.student_id
+      WHERE gs.group_id = $1 AND s.is_active = true
+    `, [groupId])).rows;
     if (students.length === 0) return res.json({ success: true, message: 'No active students in this group', enrolled: 0 });
 
     const studentIds = students.map(s => s.id);
@@ -14228,6 +14233,7 @@ app.post('/api/groups/:groupId/enroll-students', async (req, res) => {
         AND s.session_type = 'Private'
         AND s.group_id IS NULL
         AND s.status IN ('Pending', 'Scheduled')
+        AND (s.session_date + s.session_time) AT TIME ZONE 'UTC' > NOW()
       ORDER BY s.session_date, s.session_time, s.id
       FOR UPDATE
     `, [studentIds])).rows;
@@ -25741,6 +25747,7 @@ app.post('/api/groups/:groupId/merge-matching-sessions', async (req, res) => {
       WHERE st.is_active = true
         AND s.session_type = 'Private'
         AND s.group_id IS NULL
+        AND (s.session_date + s.session_time) AT TIME ZONE 'UTC' > NOW()
         AND COALESCE(s.status, 'Pending') NOT IN ('Cancelled', 'Cancelled by Parent')
       ORDER BY s.session_date, s.session_time, st.name
     `, [groupId])).rows;
