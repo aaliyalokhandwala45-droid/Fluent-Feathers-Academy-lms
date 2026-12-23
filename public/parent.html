@@ -4422,12 +4422,18 @@ setTimeout(() => {
       setInterval(_parentDbPing, 20 * 1000);                                // layer 1
       document.addEventListener('click', _parentDbPing, { passive: true });  // layer 2
       document.addEventListener('visibilitychange', () => {                  // layer 3
-        if (document.visibilityState === 'visible') _parentDbPing();
+        if (document.visibilityState === 'visible') {
+          _parentDbPing();
+          refreshParentClassLists();
+        }
       });
       _parentDbPing();                                                       // layer 0
       // 
 
       showTab('upcoming');
+      if (!parentSessionRefreshInterval) {
+        parentSessionRefreshInterval = setInterval(refreshParentClassLists, 10000);
+      }
     }
 
     // ==================== RED DOT INDICATORS ====================
@@ -5709,10 +5715,25 @@ setTimeout(() => {
     const sessionsCacheTTL = 60000;
     let lightSessionsCache = { studentId: null, loadedAt: 0, data: null, promise: null };
     let fullSessionsCache = { studentId: null, loadedAt: 0, data: null, promise: null };
+    let parentSessionRefreshInterval = null;
+    let parentSessionRefreshInFlight = false;
 
     function resetSessionsCache() {
       lightSessionsCache = { studentId: null, loadedAt: 0, data: null, promise: null };
       fullSessionsCache = { studentId: null, loadedAt: 0, data: null, promise: null };
+    }
+
+    async function refreshParentClassLists() {
+      if (!currentStudent?.id || parentSessionRefreshInFlight || document.visibilityState === 'hidden') return;
+      parentSessionRefreshInFlight = true;
+      try {
+        resetSessionsCache();
+        await Promise.all([loadUpcoming(false, true), loadPast(false, true)]);
+      } catch (err) {
+        console.warn('Could not refresh parent class lists:', err.message);
+      } finally {
+        parentSessionRefreshInFlight = false;
+      }
     }
 
     async function getStudentSessions({ light = false, forceRefresh = false } = {}) {
@@ -5778,6 +5799,10 @@ setTimeout(() => {
       const now = Date.now();
       return now >= start - 5 * 60000 && now <= start + parseDurationMinutes(session.duration) * 60000;
     }
+    function isSessionEnded(session) {
+      const start = getSessionStartDate(session).getTime();
+      return Number.isFinite(start) && Date.now() > start + parseDurationMinutes(session.duration) * 60000;
+    }
     function isSessionCancelledForStudent(session) {
       const status = String(session?.status || '').trim().toLowerCase();
       const studentAttendance = String(session?.student_attendance || '').trim().toLowerCase();
@@ -5833,11 +5858,11 @@ setTimeout(() => {
     }
 
     let _upcomingRetryCount = 0;
-    async function loadUpcoming(showLoadingOverlay = true) {
+    async function loadUpcoming(showLoadingOverlay = true, forceRefresh = false) {
       try {
         if (showLoadingOverlay) setPortalDbLoading(true, 'Loading upcoming classes...');
         renderUpcomingTimezoneLabel();
-        const sessions = await getStudentSessions({ light: true });
+        const sessions = await getStudentSessions({ light: true, forceRefresh });
 
         // Build serial numbers from ALL sessions (sorted ascending by date from API)
         buildSerialNumbers(sessions);
@@ -5847,6 +5872,7 @@ setTimeout(() => {
           if (!s.session_date) return false;
           const dateStr = getDateStr(s.session_date);
           if (dateStr < today) return false;
+          if (isSessionEnded(s)) return false;
           const status = String(s.status || '').trim().toLowerCase();
           if (!['pending', 'scheduled', 'completed', 'missed', 'absent', 'present'].includes(status) && !isSessionLiveNow(s)) return false;
           if (['completed', 'missed', 'absent', 'present'].includes(status) && !isSessionLiveNow(s)) return false;
@@ -6055,7 +6081,7 @@ setTimeout(() => {
           if (!s.session_date) return false;
           const sessionDate = getDateStr(s.session_date);
           if (!firstClassDate || sessionDate < firstClassDate) return false;
-          return !isSessionLiveNow(s) && (sessionDate < today || ['Completed', 'Missed'].includes(String(s.status || '').trim()));
+          return !isSessionLiveNow(s) && (sessionDate < today || isSessionEnded(s));
         }).sort((a, b) => {
           // Sort by date descending (most recent first)
           const dA = getDateStr(a.session_date);

@@ -15342,6 +15342,8 @@ app.post('/api/sessions/:sessionId/attendance', async (req, res) => {
     const prevStatus = session.rows[0]?.status;
 
     await pool.query('UPDATE sessions SET status = $1 WHERE id = $2', [sessionStatus, sessionId]);
+    // Parent portal reads cached session lists; clear both views after the write.
+    if (session.rows[0]?.student_id) clearStudentSessionsCache(session.rows[0].student_id);
 
     if (session.rows[0] && session.rows[0].student_id) {
       const studentId = session.rows[0].student_id;
@@ -15662,10 +15664,6 @@ app.post('/api/sessions/:sessionId/group-attendance', async (req, res) => {
   const client = await pool.connect();
   try {
     const { attendanceData } = req.body;
-    // Invalidate sessions cache for all affected students so next load is fresh
-    if (Array.isArray(attendanceData)) {
-      attendanceData.forEach(r => { if (r.student_id) clearStudentSessionsCache(r.student_id); });
-    }
     clearAdminDashboardCache();
     const sessionId = req.params.sessionId;
 
@@ -15822,6 +15820,10 @@ app.post('/api/sessions/:sessionId/group-attendance', async (req, res) => {
     const nextSessionStatus = hasPendingAttendance ? 'Pending' : 'Completed';
     await client.query('UPDATE sessions SET status = $1 WHERE id = $2', [nextSessionStatus, sessionId]);
     await client.query('COMMIT');
+    // Bust parent session caches after the attendance transaction commits.
+    if (Array.isArray(attendanceData)) {
+      attendanceData.forEach(r => { if (r.student_id) clearStudentSessionsCache(r.student_id); });
+    }
     clearAdminDashboardCache();
 
     if (Array.isArray(attendanceData)) {
