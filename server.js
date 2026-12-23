@@ -14302,8 +14302,8 @@ async function canShowParentUpcomingSessions(studentId) {
             FROM sessions ps
             WHERE ps.student_id = st.id
               AND ps.session_type = 'Private'
-              AND (ps.session_date + ps.session_time) >= (NOW() AT TIME ZONE 'UTC')
-              AND ps.status IN ('Pending', 'Scheduled')
+              AND (ps.session_date + ps.session_time) >= ((NOW() AT TIME ZONE 'UTC') - INTERVAL '2 hours')
+              AND ps.status IN ('Pending', 'Scheduled', 'Completed')
           )
           OR EXISTS (
             SELECT 1
@@ -14312,9 +14312,9 @@ async function canShowParentUpcomingSessions(studentId) {
               ON ga.session_id = gs.id
              AND ga.student_id = st.id
             WHERE gs.session_type = 'Group'
-              AND (gs.session_date + gs.session_time) >= (NOW() AT TIME ZONE 'UTC')
-              AND gs.status IN ('Pending', 'Scheduled')
-              AND COALESCE(ga.attendance, 'Pending') = 'Pending'
+              AND (gs.session_date + gs.session_time) >= ((NOW() AT TIME ZONE 'UTC') - INTERVAL '2 hours')
+              AND gs.status IN ('Pending', 'Scheduled', 'Completed')
+              AND LOWER(TRIM(COALESCE(ga.attendance, 'Pending'))) NOT IN ('cancelled', 'cancelled by parent', 'excused', 'unexcused')
           )
         ) AS has_pending_class
       FROM students st
@@ -14332,14 +14332,15 @@ async function canShowParentUpcomingSessions(studentId) {
 function restrictParentSessionsWithoutUpcomingAccess(sessions, hasUpcomingAccess) {
   if (hasUpcomingAccess) return sessions;
 
-  const today = new Date().toISOString().slice(0, 10);
+  const now = new Date();
   return sessions
     .filter(session => {
-      const sessionDate = session.session_date instanceof Date
-        ? session.session_date.toISOString().slice(0, 10)
-        : String(session.session_date || '').slice(0, 10);
       const status = String(session.status || '').trim().toLowerCase();
-      return !(sessionDate >= today && ['pending', 'scheduled'].includes(status));
+      const start = buildUtcInstant(session.session_date, session.session_time);
+      const end = start ? new Date(start.getTime() + parseDurationMinutes(session.duration) * 60000) : null;
+      const isLive = start && start <= new Date(now.getTime() + 5 * 60000) && end >= now
+        && !['cancelled', 'cancelled by parent', 'excused', 'unexcused'].includes(status);
+      return !isLive;
     })
     .map(session => ({
       ...session,

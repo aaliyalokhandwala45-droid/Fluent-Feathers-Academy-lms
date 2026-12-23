@@ -5772,6 +5772,12 @@ setTimeout(() => {
       }
       return new Date(guess);
     }
+    function isSessionLiveNow(session) {
+      const start = getSessionStartDate(session).getTime();
+      if (!Number.isFinite(start)) return false;
+      const now = Date.now();
+      return now >= start - 5 * 60000 && now <= start + parseDurationMinutes(session.duration) * 60000;
+    }
     function isSessionCancelledForStudent(session) {
       const status = String(session?.status || '').trim().toLowerCase();
       const studentAttendance = String(session?.student_attendance || '').trim().toLowerCase();
@@ -5842,14 +5848,13 @@ setTimeout(() => {
           const dateStr = getDateStr(s.session_date);
           if (dateStr < today) return false;
           const status = String(s.status || '').trim().toLowerCase();
-          if (!['pending', 'scheduled', 'completed'].includes(status)) return false;
-          if (status === 'completed') {
-            const classEnd = getSessionStartDate(s).getTime() + parseDurationMinutes(s.duration) * 60000;
-            if (!Number.isFinite(classEnd) || Date.now() > classEnd) return false;
-          }
+          if (!['pending', 'scheduled', 'completed', 'missed', 'absent', 'present'].includes(status) && !isSessionLiveNow(s)) return false;
+          if (['completed', 'missed', 'absent', 'present'].includes(status) && !isSessionLiveNow(s)) return false;
           if (String(s.source_type || '').toLowerCase() === 'group'
-              && String(s.student_attendance || 'pending').trim().toLowerCase() !== 'pending') return false;
-          if (isSessionCancelledForStudent(s)) return false;
+              && String(s.student_attendance || 'pending').trim().toLowerCase() !== 'pending' && !isSessionLiveNow(s)) return false;
+          const sessionStatus = String(s.status || '').trim().toLowerCase();
+          if (['cancelled', 'cancelled by parent', 'excused', 'unexcused'].includes(sessionStatus)) return false;
+          if (['cancelled', 'cancelled by parent', 'excused', 'unexcused'].includes(String(s.student_attendance || '').trim().toLowerCase())) return false;
           return true;
         }).sort((a, b) => {
           const dA = getDateStr(a.session_date);
@@ -6031,7 +6036,7 @@ setTimeout(() => {
         // Build serial numbers from ALL sessions (sorted ascending by date from API)
         buildSerialNumbers(sessions);
 
-        const today = new Date().toISOString().split('T')[0];
+        const today = getPortalDateStr();
         // Group batches can contain sessions from before a child joined. Start
         // their visible history at the first class that actually reached an
         // outcome for this child, so older batch records do not leak into Past.
@@ -6050,7 +6055,7 @@ setTimeout(() => {
           if (!s.session_date) return false;
           const sessionDate = getDateStr(s.session_date);
           if (!firstClassDate || sessionDate < firstClassDate) return false;
-          return sessionDate < today || ['Completed', 'Missed'].includes(s.status);
+          return !isSessionLiveNow(s) && (sessionDate < today || ['Completed', 'Missed'].includes(String(s.status || '').trim()));
         }).sort((a, b) => {
           // Sort by date descending (most recent first)
           const dA = getDateStr(a.session_date);
