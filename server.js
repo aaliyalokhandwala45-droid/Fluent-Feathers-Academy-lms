@@ -17780,6 +17780,57 @@ app.post('/api/sessions/:sessionId/group-cancel-student', async (req, res) => {
   }
 });
 
+// Restore one student's excused group booking without changing the shared batch.
+app.post('/api/sessions/:sessionId/group-restore-student', async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const studentId = Number(req.body.student_id);
+    const sessionId = Number(req.params.sessionId);
+    if (!Number.isInteger(studentId) || studentId <= 0) {
+      return res.status(400).json({ error: 'A valid student_id is required.' });
+    }
+
+    await client.query('BEGIN');
+    const booking = (await client.query(`
+      SELECT sa.attendance
+      FROM session_attendance sa
+      JOIN sessions s ON s.id = sa.session_id
+      WHERE sa.session_id = $1 AND sa.student_id = $2 AND s.session_type = 'Group'
+      FOR UPDATE OF sa
+    `, [sessionId, studentId])).rows[0];
+    if (!booking) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Student booking not found for this group class.' });
+    }
+    if (booking.attendance !== 'Excused') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Only an Excused group booking can be restored.' });
+    }
+
+    await client.query(
+      `UPDATE session_attendance SET attendance = 'Pending' WHERE session_id = $1 AND student_id = $2`,
+      [sessionId, studentId]
+    );
+    await client.query(
+      `DELETE FROM makeup_classes WHERE student_id = $1 AND original_session_id = $2 AND status = 'Available'`,
+      [studentId, sessionId]
+    );
+    await client.query(
+      `UPDATE students SET remaining_sessions = remaining_sessions + 1, renewal_reminder_sent = false WHERE id = $1`,
+      [studentId]
+    );
+    await client.query('COMMIT');
+    clearStudentSessionsCache(studentId);
+    clearAdminDashboardCache();
+    return res.json({ success: true, message: 'Student restored to this batch class. The batch remains active.' });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    return res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+});
+
 app.post('/api/parent/cancel-class', async (req, res) => {
   const id = req.adminStudentId || req.body.student_id;
   const client = await pool.connect();
