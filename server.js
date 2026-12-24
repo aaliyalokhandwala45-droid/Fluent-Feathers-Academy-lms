@@ -17802,27 +17802,42 @@ app.post('/api/sessions/:sessionId/group-restore-student', async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Student booking not found for this group class.' });
     }
-    if (booking.attendance !== 'Excused') {
+    if (!['Excused', 'Pending'].includes(booking.attendance)) {
       await client.query('ROLLBACK');
-      return res.status(400).json({ error: 'Only an Excused group booking can be restored.' });
+      return res.status(400).json({ error: 'Only an Excused or Pending group booking can be restored or refreshed.' });
     }
 
-    await client.query(
-      `UPDATE session_attendance SET attendance = 'Pending' WHERE session_id = $1 AND student_id = $2`,
-      [sessionId, studentId]
-    );
-    await client.query(
-      `DELETE FROM makeup_classes WHERE student_id = $1 AND original_session_id = $2 AND status = 'Available'`,
-      [studentId, sessionId]
-    );
-    await client.query(
-      `UPDATE students SET remaining_sessions = remaining_sessions + 1, renewal_reminder_sent = false WHERE id = $1`,
-      [studentId]
-    );
+    if (booking.attendance === 'Excused') {
+      await client.query(
+        `UPDATE session_attendance SET attendance = 'Pending' WHERE session_id = $1 AND student_id = $2`,
+        [sessionId, studentId]
+      );
+      await client.query(
+        `DELETE FROM makeup_classes WHERE student_id = $1 AND original_session_id = $2 AND status = 'Available'`,
+        [studentId, sessionId]
+      );
+      await client.query(
+        `UPDATE students SET remaining_sessions = remaining_sessions + 1, renewal_reminder_sent = false WHERE id = $1`,
+        [studentId]
+      );
+    }
+    // A future group slot may still carry a stale Completed status from an
+    // earlier attendance update. Manage Schedule derives "Scheduled" from
+    // this student's Pending attendance, while both Upcoming views filter the
+    // shared session status. Reopen only future, non-cancelled group sessions.
+    await client.query(`
+      UPDATE sessions
+      SET status = 'Pending'
+      WHERE id = $1
+        AND session_type = 'Group'
+        AND (session_date + COALESCE(session_time, '00:00:00'::time)) > (NOW() AT TIME ZONE 'UTC')
+        AND COALESCE(status, '') NOT IN ('Cancelled', 'Cancelled by Parent')
+        AND COALESCE(status, '') NOT IN ('Pending', 'Scheduled')
+    `, [sessionId]);
     await client.query('COMMIT');
     clearStudentSessionsCache(studentId);
     clearAdminDashboardCache();
-    return res.json({ success: true, message: 'Student restored to this batch class. The batch remains active.' });
+    return res.json({ success: true, message: 'Student booking refreshed for this batch class. The batch remains active.' });
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch (_) {}
     return res.status(500).json({ error: err.message });

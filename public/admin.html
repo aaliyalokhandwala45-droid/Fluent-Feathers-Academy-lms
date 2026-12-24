@@ -11373,7 +11373,7 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
                 <span><strong>${sessionTitle}</strong><br><span style="color: #718096;">📅 ${formatSessionTime(s)} | Status: <span style="color: ${statusColor}; font-weight: 600;">${displayStatus}${cancelledByText}</span></span></span>
               </label>
               <div style="display: flex; gap: 10px;">
-                ${s.session_type === 'Group' && s.student_attendance === 'Excused' ? `<button onclick="restoreExcusedGroupBooking(${s.id}, ${student.id})" class="btn btn-sm" style="background:#38a169;color:white;">↩ Restore booking</button>` : ''}
+                ${s.session_type === 'Group' && ['Excused', 'Pending'].includes(s.student_attendance) ? `<button onclick="restoreExcusedGroupBooking(${s.id}, ${student.id})" class="btn btn-sm" style="background:#38a169;color:white;">${s.student_attendance === 'Excused' ? '↩ Restore booking' : '↻ Refresh upcoming'}</button>` : ''}
                 ${isCancelled && s.cancelled_by === 'Teacher' ? `<button onclick="restoreCancelledSession(${s.id})" class="btn btn-sm" style="background:#38a169;color:white;">↩ Restore</button>` : ''}
                 <button onclick="editSession(${s.id}, '${sDate}', '${sTime}')" class="btn btn-sm btn-primary">Edit</button>
                 <button onclick="deleteSession(${s.id})" class="btn btn-sm btn-danger">Delete</button>
@@ -11404,7 +11404,7 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
     }
 
     async function restoreExcusedGroupBooking(sessionId, studentId) {
-      if (!confirm('Restore this student to the group class? The batch and other students will stay unchanged.')) return;
+      if (!confirm('Restore or refresh this student’s booking for the group class? The batch and other students will stay unchanged.')) return;
       try {
         const res = await fetch(`/api/sessions/${sessionId}/group-restore-student`, {
           method: 'POST',
