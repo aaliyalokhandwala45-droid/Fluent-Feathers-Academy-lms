@@ -11373,6 +11373,7 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
                 <span><strong>${sessionTitle}</strong><br><span style="color: #718096;">📅 ${formatSessionTime(s)} | Status: <span style="color: ${statusColor}; font-weight: 600;">${displayStatus}${cancelledByText}</span></span></span>
               </label>
               <div style="display: flex; gap: 10px;">
+                ${isCancelled && s.cancelled_by === 'Teacher' ? `<button onclick="restoreCancelledSession(${s.id})" class="btn btn-sm" style="background:#38a169;color:white;">↩ Restore</button>` : ''}
                 <button onclick="editSession(${s.id}, '${sDate}', '${sTime}')" class="btn btn-sm btn-primary">Edit</button>
                 <button onclick="deleteSession(${s.id})" class="btn btn-sm btn-danger">Delete</button>
               </div>
@@ -11383,6 +11384,21 @@ async function resendStudentRefundEmail(button, studentId, studentName) {
       } catch(err) {
         container.innerHTML = '<p style="color: #e53e3e;">Error loading schedule</p>';
         console.error(err);
+      }
+    }
+
+    async function restoreCancelledSession(sessionId) {
+      if (!confirm('Restore this cancelled class? Any students booked when it was cancelled will be returned to Pending.')) return;
+      try {
+        const res = await fetch(`/api/sessions/${sessionId}/restore-cancelled`, { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Could not restore class');
+        alert(data.message);
+        loadStudentSchedule();
+        loadUpcomingClasses();
+        loadCalendar();
+      } catch (err) {
+        alert('Could not restore class: ' + err.message);
       }
     }
 

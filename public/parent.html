@@ -5866,11 +5866,14 @@ setTimeout(() => {
           const status = String(s.status || '').trim().toLowerCase();
           if (!['pending', 'scheduled', 'completed', 'missed', 'absent', 'present'].includes(status) && !isSessionLiveNow(s)) return false;
           if (['completed', 'missed', 'absent', 'present'].includes(status) && !isSessionLiveNow(s)) return false;
+          const groupAttendance = String(s.student_attendance || 'pending').trim().toLowerCase();
           if (String(s.source_type || '').toLowerCase() === 'group'
-              && String(s.student_attendance || 'pending').trim().toLowerCase() !== 'pending' && !isSessionLiveNow(s)) return false;
+              && groupAttendance !== 'pending'
+              && groupAttendance !== 'cancelled by parent'
+              && !isSessionLiveNow(s)) return false;
           const sessionStatus = String(s.status || '').trim().toLowerCase();
           if (['cancelled', 'cancelled by parent', 'excused', 'unexcused'].includes(sessionStatus)) return false;
-          if (['cancelled', 'cancelled by parent', 'excused', 'unexcused'].includes(String(s.student_attendance || '').trim().toLowerCase())) return false;
+          if (['cancelled', 'excused', 'unexcused'].includes(groupAttendance)) return false;
           return true;
         }).sort((a, b) => {
           const dA = getDateStr(a.session_date);
@@ -5899,6 +5902,7 @@ setTimeout(() => {
           const d = new Date(dateStr + 'T00:00:00');
           const dayName = d.toLocaleDateString('en-US', { weekday: 'long' });
           const ClassLink = s.class_link || s.Class_link;
+          const cancelledForStudent = String(s.student_attendance || '').trim().toLowerCase() === 'cancelled by parent';
 
           // Get class duration in minutes from session (default 40 mins if not specified)
           const classDurationMins = parseDurationMinutes(s.duration);
@@ -5911,7 +5915,9 @@ setTimeout(() => {
           // Can join from 5 mins before until class duration after start (e.g., 40 mins for 40 min class)
           const canJoin = diffMinutes <= 5 && diffMinutes >= -(classDurationMins);
 
-          const ClassButton = !ClassLink
+          const ClassButton = cancelledForStudent
+  ? `<span style="color:#c53030;font-weight:700;text-decoration:line-through;">Class cancelled</span>`
+  : !ClassLink
   ? `<button class="btn-Class" style="background: #a0aec0; cursor: not-allowed;" disabled> Link unavailable</button>`
   : canJoin
   ? `<a href="${ClassLink}" target="_blank" class="btn-Class"> Join Class</a>`
@@ -5921,7 +5927,9 @@ setTimeout(() => {
           const canCancel = !isSummerCamp && diffMinutes > 60;
           const serialLabel = formatSessionSerial(s);
           const sessionLabel = `${serialLabel ? serialLabel + '  ' : ''}${dayName}, ${t.date} at ${t.time}`;
-          const CancelButton = isSummerCamp
+          const CancelButton = cancelledForStudent
+            ? `<span style="color:#c53030;font-size:0.85rem;font-weight:600;">Cancelled for this student</span>`
+            : isSummerCamp
             ? `<button disabled title="Summer camp classes cannot be cancelled" style="background:#f7fafc; color:#a0aec0; border:2px solid #e2e8f0; border-radius:6px; padding:8px 16px; cursor:not-allowed; font-size:0.85rem; font-weight:600;"> Cancel</button>`
             : canCancel
               ? `<button onclick="openCancelModal(${s.id}, '${sessionLabel.replace(/'/g, "&apos;")}')"
@@ -5930,12 +5938,13 @@ setTimeout(() => {
                   style="background:#f7fafc; color:#a0aec0; border:2px solid #e2e8f0; border-radius:6px; padding:8px 16px; cursor:not-allowed; font-size:0.85rem; font-weight:600;"> Cancel</button>`;
 
           const programName = currentStudent?.program_name || 'N/A';
-          return `<tr>
-            <td>${serialLabel ? serialLabel : ''}</td>
-            <td>${dayName}, ${t.date}</td>
-            <td><strong style="color:#B05D9E">${t.time}</strong></td>
-            <td>${getSessionClassBadge(s)}</td>
-            <td><span style="background:#edf2f7; color:#2d3748; padding:3px 8px; border-radius:8px; font-size:0.8rem; font-weight:700;">${getSessionDurationLabel(s)}</span></td>
+          const canceledCellStyle = cancelledForStudent ? 'text-decoration:line-through;color:#718096;' : '';
+          return `<tr style="${cancelledForStudent ? 'background:#fffafa;' : ''}">
+            <td style="${canceledCellStyle}">${serialLabel ? serialLabel : ''}</td>
+            <td style="${canceledCellStyle}">${dayName}, ${t.date}</td>
+            <td style="${canceledCellStyle}"><strong style="color:#B05D9E">${t.time}</strong></td>
+            <td style="${canceledCellStyle}">${getSessionClassBadge(s)}${cancelledForStudent ? '<br><strong style="color:#c53030;text-decoration:none;">Cancelled</strong>' : ''}</td>
+            <td style="${canceledCellStyle}"><span style="background:#edf2f7; color:#2d3748; padding:3px 8px; border-radius:8px; font-size:0.8rem; font-weight:700;">${getSessionDurationLabel(s)}</span></td>
             <td>${programName}</td>
             <td><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">${ClassButton}${CancelButton}</div></td>
           </tr>`;

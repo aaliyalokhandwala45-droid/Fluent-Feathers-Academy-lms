@@ -13455,6 +13455,8 @@ app.post('/api/groups/:groupId/add-to-sessions', async (req, res) => {
       SELECT s.id, s.session_date, s.session_time, s.session_number
       FROM sessions s
       WHERE s.group_id = $1 AND s.session_date >= $2
+        AND s.session_type = 'Group'
+        AND COALESCE(s.status, 'Pending') NOT IN ('Cancelled', 'Cancelled by Parent')
         AND s.id NOT IN (SELECT session_id FROM session_attendance WHERE student_id = $3)
       ORDER BY s.session_date ASC, s.session_time ASC
     `, [groupId, today, student_id]);
@@ -13522,6 +13524,11 @@ app.post('/api/groups/:groupId/add-to-sessions', async (req, res) => {
     // Note: Makeup sessions don't affect remaining_sessions - they're bonus sessions
 
     await client.query('COMMIT');
+
+    // Group session lists are cached per student; invalidate the newly booked
+    // student's entries immediately so their portal reflects this booking.
+    clearStudentSessionsCache(student_id);
+    clearAdminDashboardCache();
 
     const studentName = student.rows[0].name;
     const makeupMsg = makeupNum > 0 ? ` (${makeupNum} using makeup credits)` : '';
@@ -15208,6 +15215,69 @@ app.post('/api/sessions/:sessionId/cancel', async (req, res) => {
       try { await client.query('ROLLBACK'); } catch (rollbackErr) { console.error('Rollback failed:', rollbackErr); }
     }
     res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+// Reverse an admin/teacher cancellation and return the booked class to Pending.
+app.post('/api/sessions/:sessionId/restore-cancelled', async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const session = (await client.query(
+      'SELECT id, student_id, group_id, session_type, status, cancelled_by FROM sessions WHERE id = $1 FOR UPDATE',
+      [req.params.sessionId]
+    )).rows[0];
+    if (!session) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Session not found' });
+    }
+    if (session.status !== 'Cancelled' || session.cancelled_by !== 'Teacher') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Only classes cancelled by an admin or teacher can be restored.' });
+    }
+
+    if (session.session_type === 'Group' || session.group_id) {
+      const attendees = (await client.query(
+        `SELECT student_id FROM session_attendance
+         WHERE session_id = $1 AND attendance IN ('Excused', 'Unexcused')`,
+        [session.id]
+      )).rows;
+      for (const attendee of attendees) {
+        await client.query(
+          `UPDATE students SET remaining_sessions = remaining_sessions + 1, renewal_reminder_sent = false WHERE id = $1`,
+          [attendee.student_id]
+        );
+        await client.query(
+          `UPDATE session_attendance SET attendance = 'Pending' WHERE session_id = $1 AND student_id = $2`,
+          [session.id, attendee.student_id]
+        );
+        clearStudentSessionsCache(attendee.student_id);
+      }
+      await client.query(
+        `DELETE FROM makeup_classes WHERE original_session_id = $1 AND LOWER(COALESCE(status, '')) = 'available'`,
+        [session.id]
+      );
+    } else if (session.student_id) {
+      await client.query(
+        `UPDATE students SET remaining_sessions = remaining_sessions + 1, renewal_reminder_sent = false WHERE id = $1`,
+        [session.student_id]
+      );
+      await client.query(
+        `DELETE FROM makeup_classes WHERE student_id = $1 AND original_session_id = $2 AND LOWER(COALESCE(status, '')) = 'available'`,
+        [session.student_id, session.id]
+      );
+      clearStudentSessionsCache(session.student_id);
+    }
+
+    await client.query("UPDATE sessions SET status = 'Pending', cancelled_by = NULL WHERE id = $1", [session.id]);
+    await client.query('COMMIT');
+    clearAdminDashboardCache();
+    return res.json({ success: true, message: 'Class restored. You can now add other students, then cancel only Anas from the group roster.' });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    return res.status(500).json({ error: err.message });
   } finally {
     client.release();
   }
@@ -17755,15 +17825,15 @@ app.post('/api/parent/cancel-class', async (req, res) => {
     await client.query('BEGIN');
 
     if (isGroup) {
-      // For group sessions: mark this student's attendance as Excused, don't cancel the whole session
-      if (prevAttendance === 'Excused') {
+      // Keep the shared batch active while marking only this student's booking cancelled.
+      if (['Cancelled by Parent', 'Excused'].includes(String(prevAttendance || ''))) {
         await client.query('ROLLBACK');
         return res.status(400).json({ error: 'This class is already cancelled for this student.' });
       }
 
       await client.query(
         'UPDATE session_attendance SET attendance = $1 WHERE session_id = $2 AND student_id = $3',
-        ['Excused', session.id, id]
+        ['Cancelled by Parent', session.id, id]
       );
 
       // If class was previously counted as completed, reverse completion count.
