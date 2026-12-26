@@ -17574,7 +17574,6 @@ app.get('/api/sessions/past/all', async (req, res) => {
         SELECT s.id, s.session_date, s.session_time, s.session_number, s.status, s.session_type,
                s.ppt_file_path, s.recording_file_path, s.homework_file_path,
                s.teacher_notes, s.session_topic, s.student_id, s.group_id,
-               COALESCE(s.duration, g.duration, st.duration, '40 mins') AS duration,
                COALESCE(st.name, g.group_name, 'Unknown') as student_name,
                COALESCE(st.timezone, g.timezone, 'Asia/Kolkata') as timezone,
                g.group_name,
@@ -17597,15 +17596,7 @@ app.get('/api/sessions/past/all', async (req, res) => {
       )
       SELECT *
       FROM numbered_sessions s
-      WHERE (
-        s.session_date::date + COALESCE(s.session_time, '00:00:00'::time)
-        + (
-          COALESCE(
-            NULLIF((regexp_match(COALESCE(s.duration, '40 mins'), '([0-9]+)'))[1], '')::int,
-            40
-          ) * interval '1 minute'
-        )
-      ) <= (NOW() AT TIME ZONE 'UTC')
+      WHERE s.session_date <= (NOW() AT TIME ZONE 'UTC')::date
       ORDER BY s.session_date DESC, s.session_time DESC
       LIMIT $1
     `, [requestedLimit]);
