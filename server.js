@@ -17577,6 +17577,11 @@ app.get('/api/sessions/past/all', async (req, res) => {
                COALESCE(st.name, g.group_name, 'Unknown') as student_name,
                COALESCE(st.timezone, g.timezone, 'Asia/Kolkata') as timezone,
                g.group_name,
+               (
+                 (s.session_date::date + COALESCE(s.session_time, '00:00:00'::time))
+                 AT TIME ZONE 'UTC'
+                 AT TIME ZONE COALESCE(g.timezone, 'Asia/Kolkata')
+               ) AS group_local_session_start,
                CASE
                  WHEN lower(trim(COALESCE(s.status, ''))) = 'completed' THEN
                    COUNT(*) FILTER (
@@ -17597,6 +17602,25 @@ app.get('/api/sessions/past/all', async (req, res) => {
       SELECT *
       FROM numbered_sessions s
       WHERE s.session_date <= (NOW() AT TIME ZONE 'UTC')::date
+        AND (
+          s.session_type <> 'Group'
+          OR NOT EXISTS (
+            SELECT 1
+            FROM group_timings gt
+            WHERE gt.group_id = s.group_id
+          )
+          OR EXISTS (
+            SELECT 1
+            FROM group_timings gt
+            WHERE gt.group_id = s.group_id
+              AND COALESCE(gt.day_of_week, EXTRACT(DOW FROM gt.session_date)::int)
+                = EXTRACT(DOW FROM s.group_local_session_start)::int
+              AND EXTRACT(HOUR FROM gt.session_time)
+                = EXTRACT(HOUR FROM s.group_local_session_start)
+              AND EXTRACT(MINUTE FROM gt.session_time)
+                = EXTRACT(MINUTE FROM s.group_local_session_start)
+          )
+        )
       ORDER BY s.session_date DESC, s.session_time DESC
       LIMIT $1
     `, [requestedLimit]);
